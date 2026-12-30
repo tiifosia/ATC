@@ -11,7 +11,7 @@ import type {
 import { screenToWorld, worldToScreen } from '../utils/projection';
 
 export const RADAR_THEME = {
-  background: '#080C10',
+  background: '#070B10',
   gridLine: 'rgba(56, 81, 102, 0.13)',
   rangeRing: 'rgba(72, 107, 134, 0.16)',
   rangeLabel: 'rgba(116, 152, 180, 0.42)',

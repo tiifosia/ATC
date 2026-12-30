@@ -20,12 +20,12 @@ const COLORS = {
   standMarker: '#38BDF8',
   arrPrimary: '#38BDF8',
   depPrimary: '#FB923C',
-  arrRoute: 'rgba(56, 189, 248, 0.80)',
-  depRoute: 'rgba(251, 146, 60, 0.80)',
+  arrRoute: 'rgba(56, 189, 248, 0.85)',
+  depRoute: 'rgba(251, 146, 60, 0.85)',
   cautionAmber: '#F59E0B',
   conflictRed: '#EF4444',
-  tagBg: 'rgba(10, 16, 23, 0.88)',
-  tagBorder: 'rgba(120, 162, 194, 0.42)',
+  tagBg: 'rgba(11, 17, 24, 0.94)',
+  tagBorder: '#1A2736',
   tagText: '#E2EFFA',
   tagMuted: '#89A7C0',
 } as const;
@@ -392,13 +392,46 @@ export function renderGroundDynamicLayer(
   ctx.setLineDash([]);
   ctx.restore();
 
-  // 5. Aircraft icons, halos, and ATC data tags
-  ctx.save();
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'top';
+  // 5. Aircraft icons, halos, and screen-space de-overlapped ATC data tags
+  interface Rect {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  }
+
+  interface VisibleAcItem {
+    ac: Aircraft;
+    sx: number;
+    sy: number;
+    isSelected: boolean;
+    awaiting: boolean;
+    roleColor: string;
+    line1: string;
+    line2: string;
+    tagW: number;
+    tagH: number;
+    tx: number;
+    ty: number;
+  }
+
+  const overlapArea = (a: Rect, b: Rect, pad: number): number => {
+    const ox = Math.min(a.x + a.w + pad, b.x + b.w) - Math.max(a.x - pad, b.x);
+    if (ox <= 0) return 0;
+    const oy = Math.min(a.y + a.h + pad, b.y + b.h) - Math.max(a.y - pad, b.y);
+    if (oy <= 0) return 0;
+    return ox * oy;
+  };
+
+  const clampVal = (v: number, lo: number, hi: number): number =>
+    hi < lo ? lo : Math.max(lo, Math.min(hi, v));
 
   const iconSize = Math.max(7.5, Math.min(13, ppm * 22));
+  const tagH = 26;
+  const visibleItems: VisibleAcItem[] = [];
+  const iconKeepouts: Rect[] = [];
 
+  ctx.save();
   for (const ac of snapshot.aircraft) {
     if (ac.x < view.minX || ac.x > view.maxX || ac.y < view.minY || ac.y > view.maxY) continue;
     const [sx, sy] = worldToScreen(ac.x, ac.y, camera, width, height);
@@ -406,9 +439,42 @@ export function renderGroundDynamicLayer(
     const awaiting = isAwaitingAtc(ac);
     const roleColor = ac.role === 'ARR' ? COLORS.arrPrimary : COLORS.depPrimary;
 
-    // Caution / Conflict / Incursion rings
+    const line1 = `${ac.callsign} ${ac.aircraftType}`;
+    const spdKt = Math.round(ac.speedMps * 1.94384);
+    const line2 = spdKt > 0 ? `${ac.statusBadge} · ${spdKt}KT` : ac.statusBadge;
+
+    ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const w1 = ctx.measureText(line1).width;
+    ctx.font = '500 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const w2 = ctx.measureText(line2).width;
+    const tagW = Math.ceil(Math.max(w1, w2)) + 10;
+
+    visibleItems.push({
+      ac,
+      sx,
+      sy,
+      isSelected,
+      awaiting,
+      roleColor,
+      line1,
+      line2,
+      tagW,
+      tagH,
+      tx: sx + iconSize + 10,
+      ty: sy - tagH - 6,
+    });
+
+    const kr = iconSize + 2;
+    iconKeepouts.push({ x: sx - kr, y: sy - kr, w: kr * 2, h: kr * 2 });
+  }
+
+  // Pass 1: Draw rings & jet silhouettes (selected aircraft silhouette drawn last)
+  const iconDrawOrder = [...visibleItems].sort((a, b) => Number(a.isSelected) - Number(b.isSelected));
+  for (const item of iconDrawOrder) {
+    const { ac, sx, sy, isSelected, awaiting, roleColor } = item;
+
     if (ac.incursionActive || ac.conflictLevel === 'conflict') {
-      ctx.strokeStyle = `rgba(239, 68, 68, ${0.6 + pulse * 0.4})`;
+      ctx.strokeStyle = `rgba(239, 68, 68, ${0.65 + pulse * 0.35})`;
       ctx.fillStyle = 'rgba(239, 68, 68, 0.14)';
       ctx.lineWidth = 2;
       ctx.beginPath();
@@ -423,7 +489,6 @@ export function renderGroundDynamicLayer(
       ctx.stroke();
     }
 
-    // Selected highlight ring
     if (isSelected) {
       ctx.strokeStyle = '#FFFFFF';
       ctx.lineWidth = 1.6;
@@ -433,7 +498,7 @@ export function renderGroundDynamicLayer(
     } else if (awaiting) {
       ctx.strokeStyle =
         ac.phase === 'HOLD_SHORT_CROSS' || ac.phase === 'HOLD_SHORT_DEP'
-          ? `rgba(245, 158, 11, ${0.4 + pulse * 0.5})`
+          ? `rgba(245, 158, 11, ${0.42 + pulse * 0.48})`
           : `rgba(255, 255, 255, ${0.2 + pulse * 0.35})`;
       ctx.lineWidth = 1.2;
       ctx.beginPath();
@@ -441,33 +506,109 @@ export function renderGroundDynamicLayer(
       ctx.stroke();
     }
 
-    // Aircraft vector silhouette
-    drawJetIcon(ctx, sx, sy, ac.headingDeg, iconSize, roleColor, '#080C10');
+    drawJetIcon(ctx, sx, sy, ac.headingDeg, iconSize, roleColor, '#070B10');
+  }
 
-    // Compact ATC data tag
-    const line1 = `${ac.callsign} ${ac.aircraftType}`;
-    const spdKt = Math.round(ac.speedMps * 1.94384);
-    const line2 = spdKt > 0 ? `${ac.statusBadge} · ${spdKt}KT` : ac.statusBadge;
+  // Pass 2: Deterministic priority slot placement for label de-overlapping
+  const placementPriority = (item: VisibleAcItem): number => {
+    if (item.isSelected) return 0;
+    if (item.ac.incursionActive || item.ac.conflictLevel === 'conflict') return 1;
+    if (item.awaiting) return 2;
+    return 3;
+  };
 
-    ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, monospace';
-    const w1 = ctx.measureText(line1).width;
-    ctx.font = '500 9px ui-monospace, SFMono-Regular, Menlo, monospace';
-    const w2 = ctx.measureText(line2).width;
+  const placementOrder = [...visibleItems].sort((a, b) => {
+    const pa = placementPriority(a);
+    const pb = placementPriority(b);
+    if (pa !== pb) return pa - pb;
+    return a.ac.id.localeCompare(b.ac.id);
+  });
 
-    const tagW = Math.max(w1, w2) + 10;
-    const tagH = 26;
-    const tx = sx + iconSize + 7;
-    const ty = sy - tagH * 0.5;
+  const radii = [
+    iconSize + 10,
+    iconSize + 28,
+    iconSize + 48,
+    iconSize + 72,
+    iconSize + 98,
+  ];
+  const placedRects: Rect[] = [];
+  const tagPad = 3;
 
-    // Leader line
-    ctx.strokeStyle = isSelected ? '#FFFFFF' : 'rgba(120, 162, 194, 0.4)';
-    ctx.lineWidth = 1;
+  for (const item of placementOrder) {
+    const { sx, sy, tagW } = item;
+    let bestRect: Rect = {
+      x: clampVal(sx + iconSize + 10, 4, width - tagW - 4),
+      y: clampVal(sy - tagH - 6, 4, height - tagH - 4),
+      w: tagW,
+      h: tagH,
+    };
+    let bestScore = Infinity;
+    let foundClean = false;
+
+    for (let ri = 0; ri < radii.length && !foundClean; ri++) {
+      const r = radii[ri];
+      const dx = r * 0.85;
+      const dy = r * 0.45;
+      const candidates: Array<[number, number]> = [
+        [sx + dx, sy - dy - tagH], // Top-Right
+        [sx + dx, sy + dy], // Bottom-Right
+        [sx - dx - tagW, sy - dy - tagH], // Top-Left
+        [sx - dx - tagW, sy + dy], // Bottom-Left
+        [sx + r, sy - tagH * 0.5], // Right
+        [sx - r - tagW, sy - tagH * 0.5], // Left
+        [sx - tagW * 0.5, sy - r - tagH], // Top
+        [sx - tagW * 0.5, sy + r], // Bottom
+      ];
+
+      for (let ci = 0; ci < candidates.length; ci++) {
+        const cx = clampVal(candidates[ci][0], 4, width - tagW - 4);
+        const cy = clampVal(candidates[ci][1], 4, height - tagH - 4);
+        const cand: Rect = { x: cx, y: cy, w: tagW, h: tagH };
+
+        let totalOverlap = 0;
+        for (let pi = 0; pi < placedRects.length; pi++) {
+          totalOverlap += overlapArea(cand, placedRects[pi], tagPad);
+        }
+        for (let ki = 0; ki < iconKeepouts.length; ki++) {
+          totalOverlap += overlapArea(cand, iconKeepouts[ki], 2);
+        }
+
+        if (totalOverlap === 0) {
+          bestRect = cand;
+          foundClean = true;
+          break;
+        }
+        if (totalOverlap < bestScore) {
+          bestScore = totalOverlap;
+          bestRect = cand;
+        }
+      }
+    }
+
+    item.tx = bestRect.x;
+    item.ty = bestRect.y;
+    placedRects.push(bestRect);
+  }
+
+  // Pass 3: Render leader lines & data tags (selected tag always on top)
+  const tagDrawOrder = [...visibleItems].sort((a, b) => Number(a.isSelected) - Number(b.isSelected));
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+
+  for (const item of tagDrawOrder) {
+    const { ac, sx, sy, isSelected, awaiting, roleColor, line1, line2, tagW, tx, ty } = item;
+
+    // Leader line from aircraft icon toward nearest perimeter point on tag box
+    const ax = clampVal(sx, tx, tx + tagW);
+    const ay = clampVal(sy, ty, ty + tagH);
+    ctx.strokeStyle = isSelected ? '#FFFFFF' : 'rgba(120, 162, 194, 0.48)';
+    ctx.lineWidth = isSelected ? 1.2 : 1;
     ctx.beginPath();
-    ctx.moveTo(sx + iconSize * 0.7, sy);
-    ctx.lineTo(tx, sy);
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(ax, ay);
     ctx.stroke();
 
-    // Box background & border
+    // Sharp instrument tag box
     ctx.fillStyle = COLORS.tagBg;
     ctx.strokeStyle =
       ac.incursionActive || ac.conflictLevel === 'conflict'
@@ -479,15 +620,15 @@ export function renderGroundDynamicLayer(
             : COLORS.tagBorder;
     ctx.lineWidth = isSelected || ac.incursionActive ? 1.4 : 1;
     ctx.beginPath();
-    ctx.roundRect(tx, ty, tagW, tagH, 3);
+    ctx.roundRect(tx, ty, tagW, tagH, 2);
     ctx.fill();
     ctx.stroke();
 
-    // Role accent bar on left edge of tag
+    // Left role accent bar
     ctx.fillStyle = roleColor;
     ctx.fillRect(tx, ty, 2.5, tagH);
 
-    // Text
+    // Callsign & status text
     ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.fillStyle = COLORS.tagText;
     ctx.fillText(line1, tx + 6, ty + 3);

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   airportCrossCoord,
   getSectorRunways,
@@ -60,6 +60,7 @@ export function GroundControlPanel({
   onToggleHold,
 }: GroundControlPanelProps) {
   const logEndRef = useRef<HTMLDivElement | null>(null);
+  const [logCollapsed, setLogCollapsed] = useState(false);
 
   const sortedStrips = useMemo(() => {
     return [...snapshot.aircraft].sort((a, b) => {
@@ -78,8 +79,10 @@ export function GroundControlPanel({
   const depRunways = getSectorRunways(snapshot.flow, snapshot.sector).departureRunways;
 
   useEffect(() => {
-    logEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [snapshot.radioLog.length]);
+    if (!logCollapsed) {
+      logEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [snapshot.radioLog.length, logCollapsed]);
 
   const getQuickAction = (ac: Aircraft): QuickAction | null => {
     if (ac.role === 'ARR' && ac.phase === 'WAIT_GATE') {
@@ -144,17 +147,15 @@ export function GroundControlPanel({
       selected.phase === 'VACATING');
 
   return (
-    <>
-      {/* Right Flight Strip Panel */}
-      <aside className="hud-panel gc-strip-panel" aria-label="Flight Strips">
-        <div className="gc-panel-header">
+    <aside className="gc-sidebar" aria-label="Ground Control Sidebar">
+      {/* 1. Top: Scrollable Flight Strips */}
+      <section className="gc-section gc-strips-section" aria-label="Flight Strips">
+        <div className="gc-section-header">
           <span>FLIGHT STRIPS</span>
           <span className="gc-count">{sortedStrips.length}</span>
         </div>
         <div className="gc-strip-list">
-          {sortedStrips.length === 0 && (
-            <div className="gc-empty">NO ACTIVE TRAFFIC</div>
-          )}
+          {sortedStrips.length === 0 && <div className="gc-empty">NO ACTIVE TRAFFIC</div>}
           {sortedStrips.map((ac) => {
             const isSel = ac.id === snapshot.selectedAircraftId;
             const alert = ac.incursionActive || ac.conflictLevel === 'conflict';
@@ -222,97 +223,129 @@ export function GroundControlPanel({
             );
           })}
         </div>
-      </aside>
+      </section>
 
-      {/* Bottom Dock: Command Bar + Radio Log */}
-      <section className="gc-bottom-dock" aria-label="Ground Control Command Deck">
-        <div className="hud-panel gc-cmd-panel">
-          <div className="gc-cmd-header">
-            {selected ? (
-              <>
-                <span
-                  className={`gc-cmd-role ${selected.role === 'ARR' ? 'is-arr' : 'is-dep'}`}
-                >
-                  {selected.role}
-                </span>
-                <span className="gc-cmd-cs">{selected.callsign}</span>
-                <span className="gc-cmd-meta">{selected.aircraftType}</span>
-                <span className="gc-cmd-badge">{selected.statusBadge}</span>
-                <span className="gc-cmd-spd">
-                  {Math.round(selected.speedMps * 1.94384)} KT
-                </span>
-              </>
-            ) : (
-              <span className="gc-cmd-placeholder">SELECT AN AIRCRAFT</span>
-            )}
-          </div>
-
-          <div className="gc-cmd-actions">
-            <button
-              type="button"
-              className="gc-btn gc-btn-arr"
-              disabled={!canAutoGate}
-              onClick={() => selected && onAutoGate(selected.id)}
-            >
-              AUTO GATE
-            </button>
-            <button
-              type="button"
-              className="gc-btn gc-btn-dep"
-              disabled={!canPushback}
-              onClick={() => selected && onPushback(selected.id)}
-            >
-              PUSHBACK
-            </button>
-            {depRunways.map((rwy) => (
-              <button
-                key={rwy}
-                type="button"
-                className="gc-btn gc-btn-dep"
-                disabled={!canTaxiDep}
-                onClick={() => selected && onTaxiRunway(selected.id, rwy)}
-              >
-                TAXI {rwy}
-              </button>
-            ))}
-            <button
-              type="button"
-              className="gc-btn gc-btn-warn"
-              disabled={!canCross}
-              onClick={() => selected && onCrossRunway(selected.id)}
-            >
-              CROSS {selected?.holdShortRunwayLabel ?? 'RWY'}
-            </button>
-            <button
-              type="button"
-              className="gc-btn gc-btn-go"
-              disabled={!canTakeoff}
-              onClick={() => selected && onTakeoff(selected.id)}
-            >
-              CLEARED TAKEOFF
-            </button>
-            <button
-              type="button"
-              className={`gc-btn ${selected?.manualHold ? 'gc-btn-go' : 'gc-btn-hold'}`}
-              disabled={!canHoldToggle}
-              onClick={() => selected && onToggleHold(selected.id)}
-            >
-              {selected?.manualHold ? 'CONTINUE' : 'HOLD'}
-            </button>
-          </div>
-
-          {selected?.role === 'ARR' && selected.phase === 'WAIT_GATE' && (
-            <div className="gc-cmd-hint">
-              Click any highlighted empty gate on map, or press AUTO GATE
-            </div>
+      {/* 2. Middle: Selected Aircraft Command Deck */}
+      <section className="gc-section gc-cmd-section" aria-label="Selected Aircraft Commands">
+        <div className="gc-section-header">
+          <span>SELECTED AIRCRAFT</span>
+          {selected && (
+            <span className="gc-cmd-spd">{Math.round(selected.speedMps * 1.94384)} KT</span>
           )}
         </div>
 
-        <div className="hud-panel gc-radio-panel" aria-label="Radio Log">
-          <div className="gc-panel-header">
-            <span>RADIO LOG</span>
+        <div className="gc-cmd-body">
+          {!selected ? (
+            <div className="gc-cmd-empty">Select an aircraft on radar or strip</div>
+          ) : (
+            <>
+              <div className="gc-cmd-summary">
+                <span className={`gc-cmd-role ${selected.role === 'ARR' ? 'is-arr' : 'is-dep'}`}>
+                  {selected.role}
+                </span>
+                <span className="gc-cmd-cs">{selected.callsign}</span>
+                <span className="gc-cmd-type">{selected.aircraftType}</span>
+                <span className="gc-cmd-badge">{selected.statusBadge}</span>
+              </div>
+
+              <div className="gc-cmd-grid">
+                {selected.role === 'ARR' ? (
+                  <>
+                    <button
+                      type="button"
+                      className="gc-btn gc-btn-arr"
+                      disabled={!canAutoGate}
+                      onClick={() => onAutoGate(selected.id)}
+                    >
+                      AUTO GATE
+                    </button>
+                    <button
+                      type="button"
+                      className="gc-btn gc-btn-warn"
+                      disabled={!canCross}
+                      onClick={() => onCrossRunway(selected.id)}
+                    >
+                      CROSS {selected.holdShortRunwayLabel ?? 'RWY'}
+                    </button>
+                    <button
+                      type="button"
+                      className={`gc-btn ${selected.manualHold ? 'gc-btn-go' : 'gc-btn-hold'}`}
+                      disabled={!canHoldToggle}
+                      onClick={() => onToggleHold(selected.id)}
+                    >
+                      {selected.manualHold ? 'CONTINUE' : 'HOLD'}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="gc-btn gc-btn-dep"
+                      disabled={!canPushback}
+                      onClick={() => onPushback(selected.id)}
+                    >
+                      PUSHBACK
+                    </button>
+                    {depRunways.map((rwy) => (
+                      <button
+                        key={rwy}
+                        type="button"
+                        className="gc-btn gc-btn-dep"
+                        disabled={!canTaxiDep}
+                        onClick={() => onTaxiRunway(selected.id, rwy)}
+                      >
+                        TAXI {rwy}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      className="gc-btn gc-btn-go"
+                      disabled={!canTakeoff}
+                      onClick={() => onTakeoff(selected.id)}
+                    >
+                      TAKEOFF
+                    </button>
+                    <button
+                      type="button"
+                      className={`gc-btn ${selected.manualHold ? 'gc-btn-go' : 'gc-btn-hold'}`}
+                      disabled={!canHoldToggle}
+                      onClick={() => onToggleHold(selected.id)}
+                    >
+                      {selected.manualHold ? 'CONTINUE' : 'HOLD'}
+                    </button>
+                  </>
+                )}
+              </div>
+
+              {selected.role === 'ARR' && selected.phase === 'WAIT_GATE' && (
+                <div className="gc-cmd-hint">Click empty gate on map or AUTO GATE</div>
+              )}
+            </>
+          )}
+        </div>
+      </section>
+
+      {/* 3. Bottom: Collapsible Radio Log */}
+      <section
+        className={`gc-section gc-radio-section ${logCollapsed ? 'is-collapsed' : ''}`}
+        aria-label="Radio Log"
+      >
+        <button
+          type="button"
+          className="gc-section-header gc-radio-toggle"
+          aria-expanded={!logCollapsed}
+          onClick={() => setLogCollapsed((c) => !c)}
+        >
+          <span>RADIO LOG</span>
+          <span className="gc-radio-meta">
             <span className="gc-count">{formatClock(snapshot.stats.simTimeSec)}</span>
-          </div>
+            <span className="gc-chevron" aria-hidden="true">
+              {logCollapsed ? '▸' : '▾'}
+            </span>
+          </span>
+        </button>
+
+        {!logCollapsed && (
           <div className="gc-radio-list">
             {snapshot.radioLog.map((entry) => (
               <div
@@ -321,17 +354,15 @@ export function GroundControlPanel({
               >
                 <span className="gc-radio-time">{formatClock(entry.simTimeSec)}</span>
                 <span className="gc-radio-tag">
-                  {entry.speaker === 'ALERT'
-                    ? 'ALERT'
-                    : entry.callsign ?? entry.speaker}
+                  {entry.speaker === 'ALERT' ? 'ALERT' : entry.callsign ?? entry.speaker}
                 </span>
                 <span className="gc-radio-msg">{entry.message}</span>
               </div>
             ))}
             <div ref={logEndRef} />
           </div>
-        </div>
+        )}
       </section>
-    </>
+    </aside>
   );
 }

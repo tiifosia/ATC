@@ -12,7 +12,6 @@ import {
   type SimSpeed,
   type TrafficDifficulty,
 } from './types/ground';
-import { formatLatLon, metersToLatLon } from './utils/projection';
 
 const INITIAL_LAYERS: LayerVisibility = {
   runways: true,
@@ -32,37 +31,41 @@ const LAYER_CONFIG: Array<{ key: keyof LayerVisibility; label: string }> = [
   { key: 'routingGraph', label: 'Routing Graph' },
 ];
 
-const SPEED_OPTIONS: Array<{ value: SimSpeed; label: string }> = [
-  { value: 0, label: 'PAUSE' },
-  { value: 1, label: '1×' },
-  { value: 2, label: '2×' },
-  { value: 4, label: '4×' },
+const SPEED_OPTIONS: Array<{ value: SimSpeed; label: string; title: string }> = [
+  { value: 0, label: '⏸', title: 'Pause' },
+  { value: 1, label: '1×', title: '1x Speed' },
+  { value: 2, label: '2×', title: '2x Speed' },
+  { value: 4, label: '4×', title: '4x Speed' },
 ];
 
 const SECTOR_OPTIONS: ControlSector[] = ['EAST', 'WEST', 'FULL'];
-const DIFFICULTY_OPTIONS: TrafficDifficulty[] = ['CALM', 'NORMAL', 'RUSH'];
+const DIFFICULTY_OPTIONS: Array<{ value: TrafficDifficulty; label: string }> = [
+  { value: 'CALM', label: 'CALM' },
+  { value: 'NORMAL', label: 'NORM' },
+  { value: 'RUSH', label: 'RUSH' },
+];
 
 function computeScaleBar(pixelsPerMeter: number): { label: string; widthPx: number } {
   const candidates = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000];
   let best = candidates[0];
   for (const m of candidates) {
     const px = m * pixelsPerMeter;
-    if (px >= 64 && px <= 160) {
+    if (px >= 56 && px <= 140) {
       best = m;
       break;
     }
-    if (px < 160) best = m;
+    if (px < 140) best = m;
   }
   return {
     label: best >= 1000 ? `${best / 1000} km` : `${best} m`,
-    widthPx: Math.max(40, Math.min(180, Math.round(best * pixelsPerMeter))),
+    widthPx: Math.max(36, Math.min(150, Math.round(best * pixelsPerMeter))),
   };
 }
 
-function formatSignedMeters(v: number | null): string {
+function formatCompactMeters(v: number | null): string {
   if (v === null) return '---';
   const sign = v >= 0 ? '+' : '-';
-  return `${sign}${Math.abs(v).toFixed(1)} m`;
+  return `${sign}${Math.round(Math.abs(v))}m`;
 }
 
 export function App() {
@@ -70,11 +73,13 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<AppMode>('VIEWER');
   const [layers, setLayers] = useState<LayerVisibility>(INITIAL_LAYERS);
+  const [layersOpen, setLayersOpen] = useState(false);
   const [resetSignal, setResetSignal] = useState(0);
   const [focusTarget, setFocusTarget] = useState<{ x: number; y: number; seq: number } | null>(
     null
   );
   const focusSeqRef = useRef(1);
+  const layersWrapRef = useRef<HTMLDivElement | null>(null);
 
   const [readout, setReadout] = useState<RadarReadout>({
     zoomFactor: 1,
@@ -86,25 +91,25 @@ export function App() {
 
   const [groundSnapshot, setGroundSnapshot] = useState<GroundSnapshot | null>(null);
   const engineRef = useRef<GroundSimulationEngine | null>(null);
-  const topBarRef = useRef<HTMLDivElement | null>(null);
-  const [topHudBottom, setTopHudBottom] = useState(116);
 
+  // Close Layers popover on outside click or Escape
   useEffect(() => {
-    const el = topBarRef.current;
-    if (!el) return;
-    const update = () => {
-      const rect = el.getBoundingClientRect();
-      setTopHudBottom(Math.ceil(rect.bottom + 12));
+    if (!layersOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (layersWrapRef.current && !layersWrapRef.current.contains(e.target as Node)) {
+        setLayersOpen(false);
+      }
     };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    window.addEventListener('resize', update);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLayersOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
     return () => {
-      ro.disconnect();
-      window.removeEventListener('resize', update);
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
     };
-  }, [mode]);
+  }, [layersOpen]);
 
   useEffect(() => {
     let active = true;
@@ -232,17 +237,6 @@ export function App() {
     engineRef.current?.reset();
   }, []);
 
-  const cursorGeo = useMemo(() => {
-    if (!airport || readout.cursorX === null || readout.cursorY === null) return null;
-    const { lat, lon } = metersToLatLon(
-      readout.cursorX,
-      readout.cursorY,
-      airport.meta.refLat,
-      airport.meta.refLon
-    );
-    return formatLatLon(lat, lon);
-  }, [airport, readout.cursorX, readout.cursorY]);
-
   const scaleBar = useMemo(
     () => computeScaleBar(readout.pixelsPerMeter),
     [readout.pixelsPerMeter]
@@ -258,255 +252,258 @@ export function App() {
   }, [mode, groundGraph, airport, activeSector]);
 
   return (
-    <div
-      className="app-shell"
-      style={{ '--top-hud-bottom': `${topHudBottom}px` } as React.CSSProperties}
-    >
-      {airport && (
-        <RadarCanvas
-          airport={airport}
-          layers={layers}
-          resetSignal={resetSignal}
-          onReadoutChange={setReadout}
-          mode={mode}
-          sector={activeSector}
-          sectorBounds={sectorBounds}
-          groundGraph={groundGraph}
-          groundEngine={engineRef.current}
-          onGroundSnapshotTick={handleGroundTick}
-          onSelectAircraft={handleSelectAircraft}
-          onAssignGate={handleAssignGateToSelected}
-          focusTarget={focusTarget}
-        />
-      )}
-
-      {!airport && !error && (
-        <div className="status-overlay">
-          <div className="status-card">LOADING RKSI VECTOR DATA...</div>
-        </div>
-      )}
-
-      {error && (
-        <div className="status-overlay">
-          <div className="status-card status-error">DATA ERROR: {error}</div>
-        </div>
-      )}
-
-      {/* Top HUD Bar */}
-      <div ref={topBarRef} className="hud-top-bar">
-        {/* Top-Left: Airport ID, Mode Switcher, Telemetry */}
-        <header className="hud-panel hud-top-left" aria-label="Radar Telemetry">
-          <div className="hud-title-row">
-            <span className="hud-pulse" aria-hidden="true" />
-            <h1 className="hud-title">RKSI — INCHEON INT&apos;L</h1>
-            <nav className="mode-tabs" aria-label="Simulation Mode">
-              <button
-                type="button"
-                className={`mode-tab ${mode === 'VIEWER' ? 'is-active' : ''}`}
-                onClick={() => setMode('VIEWER')}
-              >
-                VIEWER
-              </button>
-              <button
-                type="button"
-                className={`mode-tab ${mode === 'GROUND' ? 'is-active' : ''}`}
-                onClick={() => setMode('GROUND')}
-              >
-                GROUND
-              </button>
-              <button type="button" className="mode-tab is-disabled" disabled title="Phase 3">
-                APPROACH <span className="soon-tag">Soon</span>
-              </button>
-            </nav>
+    <div className="app-shell">
+      {/* Single-Row Docked Workstation Top Header */}
+      <header className="topbar" aria-label="ATC Workstation Header">
+        {/* Left: Airport Badge & Mode Toggle */}
+        <div className="tb-section tb-left">
+          <span className="tb-airport">
+            <span className="tb-led" aria-hidden="true" />
+            RKSI
+          </span>
+          <div className="tb-seg" role="tablist" aria-label="Mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'VIEWER'}
+              className={`tb-seg-btn ${mode === 'VIEWER' ? 'is-active' : ''}`}
+              onClick={() => setMode('VIEWER')}
+            >
+              VIEWER
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'GROUND'}
+              className={`tb-seg-btn ${mode === 'GROUND' ? 'is-active' : ''}`}
+              onClick={() => setMode('GROUND')}
+            >
+              GROUND
+            </button>
           </div>
-          <div className="hud-metrics">
-            <div className="hud-metric">
-              <span className="hud-label">ZOOM</span>
-              <span className="hud-value">{readout.zoomFactor.toFixed(2)}×</span>
-            </div>
-            <div className="hud-divider" />
-            <div className="hud-metric">
-              <span className="hud-label">X (E)</span>
-              <span className="hud-value">{formatSignedMeters(readout.cursorX)}</span>
-            </div>
-            <div className="hud-metric">
-              <span className="hud-label">Y (N)</span>
-              <span className="hud-value">{formatSignedMeters(readout.cursorY)}</span>
-            </div>
-            {cursorGeo && (
-              <>
-                <div className="hud-divider" />
-                <span className="hud-geo-inline">{cursorGeo}</span>
-              </>
-            )}
-          </div>
-        </header>
+        </div>
 
-        {/* Ground Mode Control Bar (Sector, Difficulty, Flow, Auto Gate, Speed, Stats) */}
+        {/* Center: Ground Sector, Difficulty, Flow, Auto Gate */}
         {mode === 'GROUND' && groundSnapshot && (
-          <div className="hud-panel hud-ground-bar" aria-label="Ground Simulation Controls">
-            <div className="gc-group" aria-label="Sector">
+          <div className="tb-section tb-center">
+            <div className="tb-seg" aria-label="Sector">
               {SECTOR_OPTIONS.map((sec) => (
                 <button
                   key={sec}
                   type="button"
-                  className={`gc-mini-btn gc-sector-btn ${
-                    groundSnapshot.sector === sec ? 'is-active' : ''
-                  }`}
+                  className={`tb-btn ${groundSnapshot.sector === sec ? 'is-cyan' : ''}`}
                   onClick={() => handleSetSector(sec)}
                 >
                   {sec}
                 </button>
               ))}
             </div>
-            <div className="hud-divider-v" />
-            <div className="gc-group" aria-label="Traffic Difficulty">
-              {DIFFICULTY_OPTIONS.map((diff) => (
+            <span className="tb-sep" aria-hidden="true" />
+            <div className="tb-seg" aria-label="Difficulty">
+              {DIFFICULTY_OPTIONS.map((d) => (
                 <button
-                  key={diff}
+                  key={d.value}
                   type="button"
-                  className={`gc-mini-btn gc-diff-btn ${
-                    groundSnapshot.difficulty === diff ? 'is-active' : ''
-                  }`}
-                  onClick={() => handleSetDifficulty(diff)}
+                  className={`tb-btn ${groundSnapshot.difficulty === d.value ? 'is-amber' : ''}`}
+                  onClick={() => handleSetDifficulty(d.value)}
                 >
-                  {diff}
+                  {d.label}
                 </button>
               ))}
             </div>
-            <div className="hud-divider-v" />
-            <div className="gc-flow-group">
+            <span className="tb-sep" aria-hidden="true" />
+            <div className="tb-seg" aria-label="Flow Direction">
               <button
                 type="button"
-                className={`gc-mini-btn ${groundSnapshot.flow === 'SOUTH' ? 'is-active' : ''}`}
+                className={`tb-btn ${groundSnapshot.flow === 'SOUTH' ? 'is-green' : ''}`}
                 onClick={() => handleSetFlow('SOUTH')}
               >
                 SOUTH
               </button>
               <button
                 type="button"
-                className={`gc-mini-btn ${groundSnapshot.flow === 'NORTH' ? 'is-active' : ''}`}
+                className={`tb-btn ${groundSnapshot.flow === 'NORTH' ? 'is-green' : ''}`}
                 onClick={() => handleSetFlow('NORTH')}
               >
                 NORTH
               </button>
-              <span className="gc-flow-info">
-                ARR {flowCfg.arrivalRunways.join('/')} · DEP {flowCfg.departureRunways.join('/')}
-              </span>
             </div>
-            <div className="hud-divider-v" />
+            <span className="tb-flow-rwy hide-compact">
+              {flowCfg.arrivalRunways.join('/')}·{flowCfg.departureRunways.join('/')}
+            </span>
+            <span className="tb-sep" aria-hidden="true" />
             <button
               type="button"
-              className={`gc-mini-btn gc-autogate-btn ${
-                groundSnapshot.autoGate ? 'is-active' : ''
-              }`}
+              className={`tb-btn tb-autogate ${groundSnapshot.autoGate ? 'is-cyan' : ''}`}
               aria-pressed={groundSnapshot.autoGate}
               onClick={handleToggleAutoGate}
+              title="Auto-assign closest empty gate on landing"
             >
-              AUTO GATE: {groundSnapshot.autoGate ? 'ON' : 'OFF'}
+              <span className="tb-dot" aria-hidden="true" />
+              <span className="hide-compact">AUTO </span>GATE
             </button>
-            <div className="hud-divider-v" />
-            <div className="gc-speed-group">
+          </div>
+        )}
+
+        {/* Right: Speed Controls & Stats */}
+        {mode === 'GROUND' && groundSnapshot ? (
+          <div className="tb-section tb-right">
+            <div className="tb-seg" aria-label="Simulation Speed">
               {SPEED_OPTIONS.map((opt) => (
                 <button
                   key={opt.value}
                   type="button"
-                  className={`gc-mini-btn ${groundSnapshot.speed === opt.value ? 'is-active' : ''}`}
+                  title={opt.title}
+                  aria-label={opt.title}
+                  className={`tb-btn tb-spd ${groundSnapshot.speed === opt.value ? 'is-green' : ''}`}
                   onClick={() => handleSetSpeed(opt.value)}
                 >
                   {opt.label}
                 </button>
               ))}
-              <button type="button" className="gc-mini-btn" onClick={handleResetGround}>
-                RESTART
+              <button
+                type="button"
+                className="tb-btn tb-spd"
+                title="Restart Session"
+                aria-label="Restart Session"
+                onClick={handleResetGround}
+              >
+                ↺
               </button>
             </div>
-            <div className="hud-divider-v" />
-            <div className="gc-stats-group">
-              <span className="gc-stat">
-                ARR <strong className="stat-arr">{groundSnapshot.stats.arrivalsCompleted}</strong>
+            <span className="tb-sep" aria-hidden="true" />
+            <div className="tb-stats" aria-label="Session Statistics">
+              <span className="tb-stat">
+                A<strong className="c-arr">{groundSnapshot.stats.arrivalsCompleted}</strong>
               </span>
-              <span className="gc-stat">
-                DEP <strong className="stat-dep">{groundSnapshot.stats.departuresCompleted}</strong>
+              <span className="tb-stat">
+                D<strong className="c-dep">{groundSnapshot.stats.departuresCompleted}</strong>
               </span>
-              <span className="gc-stat">
-                CONF{' '}
+              <span className="tb-stat">
+                C
                 <strong
                   className={
                     groundSnapshot.stats.conflicts + groundSnapshot.stats.incursions > 0
-                      ? 'stat-alert'
+                      ? 'c-alert'
                       : ''
                   }
                 >
                   {groundSnapshot.stats.conflicts + groundSnapshot.stats.incursions}
                 </strong>
               </span>
-              <span className="gc-stat">
-                SCORE <strong className="stat-score">{groundSnapshot.stats.score}</strong>
+              <span className="tb-stat tb-score">
+                <strong className="c-score">{groundSnapshot.stats.score}</strong>
               </span>
             </div>
           </div>
+        ) : (
+          <div className="tb-section tb-right">
+            <span className="tb-viewer-meta">
+              INCHEON INT&apos;L · RWY {airport?.meta.counts.runways ?? 4} · TWY{' '}
+              {airport?.meta.counts.taxiways ?? 0}
+            </span>
+          </div>
         )}
+      </header>
 
-        {/* Top-Right: Layer Toggles & Reset View */}
-        <aside className="hud-panel hud-top-right" aria-label="Layer Controls">
-          <div className="layer-group">
-            {LAYER_CONFIG.map(({ key, label }) => {
-              const active = layers[key];
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  className={`layer-btn ${active ? 'is-active' : ''}`}
-                  aria-pressed={active}
-                  onClick={() => toggleLayer(key)}
-                >
-                  <span className="layer-led" aria-hidden="true" />
-                  <span>{label}</span>
-                </button>
-              );
-            })}
-          </div>
-          <div className="hud-divider-v" />
-          <button type="button" className="reset-btn" onClick={handleResetView}>
-            Reset View
-          </button>
-        </aside>
-      </div>
-
-      {/* Ground Control Panels */}
-      {mode === 'GROUND' && groundSnapshot && (
-        <GroundControlPanel
-          snapshot={groundSnapshot}
-          onSelectAircraft={handleStripSelect}
-          onAutoGate={handleAutoGate}
-          onPushback={handlePushback}
-          onTaxiRunway={handleTaxiRunway}
-          onCrossRunway={handleCrossRunway}
-          onTakeoff={handleTakeoff}
-          onToggleHold={handleToggleHold}
-        />
-      )}
-
-      {/* Scale Bar (shifts up above bottom dock in GROUND mode) */}
-      {airport && (
-        <footer
-          className={`hud-panel hud-bottom-left ${mode === 'GROUND' ? 'in-ground-mode' : ''}`}
-          aria-label="Map Scale"
-        >
-          <div className="scale-bar-wrap">
-            <div className="scale-bar" style={{ width: `${scaleBar.widthPx}px` }} />
-            <span className="scale-label">{scaleBar.label}</span>
-          </div>
-          <span className="hud-meta-chip">
-            RWY {airport.meta.counts.runways} · TWY {airport.meta.counts.taxiways} · GATES{' '}
-            {groundGraph ? groundGraph.stands.length : airport.meta.counts.parkings}
-          </span>
-          {mode === 'VIEWER' && layers.gates && !readout.gatesLodActive && (
-            <span className="hud-lod-hint">ZOOM IN FOR GATES</span>
+      {/* Main Docked Workspace: Radar Canvas + Integrated Right Sidebar */}
+      <main className="workspace">
+        <div className="radar-pane">
+          {airport && (
+            <RadarCanvas
+              airport={airport}
+              layers={layers}
+              resetSignal={resetSignal}
+              onReadoutChange={setReadout}
+              mode={mode}
+              sector={activeSector}
+              sectorBounds={sectorBounds}
+              groundGraph={groundGraph}
+              groundEngine={engineRef.current}
+              onGroundSnapshotTick={handleGroundTick}
+              onSelectAircraft={handleSelectAircraft}
+              onAssignGate={handleAssignGateToSelected}
+              focusTarget={focusTarget}
+            />
           )}
-        </footer>
-      )}
+
+          {!airport && !error && (
+            <div className="status-overlay">
+              <div className="status-card">LOADING RKSI VECTOR DATA...</div>
+            </div>
+          )}
+
+          {error && (
+            <div className="status-overlay">
+              <div className="status-card status-error">DATA ERROR: {error}</div>
+            </div>
+          )}
+
+          {/* Minimal Top-Right Canvas Utilities */}
+          <div className="canvas-tools">
+            <div ref={layersWrapRef} className="layers-wrap">
+              <button
+                type="button"
+                className={`util-btn ${layersOpen ? 'is-open' : ''}`}
+                aria-expanded={layersOpen}
+                onClick={() => setLayersOpen((o) => !o)}
+              >
+                Layers ▾
+              </button>
+              {layersOpen && (
+                <div className="layers-popover" role="menu" aria-label="Map Layers">
+                  {LAYER_CONFIG.map(({ key, label }) => (
+                    <label key={key} className="layer-check">
+                      <input
+                        type="checkbox"
+                        checked={layers[key]}
+                        onChange={() => toggleLayer(key)}
+                      />
+                      <span>{label}</span>
+                    </label>
+                  ))}
+                </div>
+              )}
+            </div>
+            <button type="button" className="util-btn" onClick={handleResetView}>
+              Reset
+            </button>
+          </div>
+
+          {/* Minimal Bottom-Left Scale Bar & Subtle Telemetry */}
+          {airport && (
+            <div className="canvas-status" aria-label="Scale and Coordinates">
+              <div className="scale-bar-wrap">
+                <div className="scale-bar" style={{ width: `${scaleBar.widthPx}px` }} />
+                <span className="scale-label">{scaleBar.label}</span>
+              </div>
+              <span className="cs-sep">·</span>
+              <span className="cs-val">{readout.zoomFactor.toFixed(2)}×</span>
+              <span className="cs-sep">·</span>
+              <span className="cs-val">
+                X {formatCompactMeters(readout.cursorX)} Y {formatCompactMeters(readout.cursorY)}
+              </span>
+              {mode === 'VIEWER' && layers.gates && !readout.gatesLodActive && (
+                <span className="cs-hint">ZOOM IN FOR GATES</span>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Docked Right Ground Control Sidebar */}
+        {mode === 'GROUND' && groundSnapshot && (
+          <GroundControlPanel
+            snapshot={groundSnapshot}
+            onSelectAircraft={handleStripSelect}
+            onAutoGate={handleAutoGate}
+            onPushback={handlePushback}
+            onTaxiRunway={handleTaxiRunway}
+            onCrossRunway={handleCrossRunway}
+            onTakeoff={handleTakeoff}
+            onToggleHold={handleToggleHold}
+          />
+        )}
+      </main>
     </div>
   );
 }
