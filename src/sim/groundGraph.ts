@@ -101,7 +101,10 @@ export interface PathOptions {
 }
 
 export function headingFromVector(dx: number, dy: number): number {
-  return ((Math.atan2(dx, dy) * 180) / Math.PI + 360) % 360;
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return 0;
+  if (Math.hypot(dx, dy) < 1e-9) return 0;
+  const h = ((Math.atan2(dx, dy) * 180) / Math.PI + 360) % 360;
+  return Number.isFinite(h) ? h : 0;
 }
 
 /**
@@ -710,6 +713,66 @@ export function buildGroundGraph(airport: AirportData, config?: AirportConfig): 
     }
   }
 
+  // Deduplicate chained/adjacent Hold-Short nodes sharing the same runway & side
+  // within 2 hops and 40m so a single crossing approach never triggers two Hold Shorts.
+  const hsCandidates = Array.from(holdShortSet);
+  const toClearHs = new Set<number>();
+  for (const startId of hsCandidates) {
+    if (toClearHs.has(startId)) continue;
+    const startNode = nodes[startId];
+    const rRef = startNode.holdShortRunway;
+    if (!rRef || !runwayLines.has(rRef)) continue;
+    const startSign = Math.sign(proj(rRef, startNode.x, startNode.y).signedPerpM);
+
+    // BFS up to 2 hops along non-runway/non-stand edges to find cluster members
+    const cluster = new Set<number>([startId]);
+    const queue: Array<{ id: number; depth: number }> = [{ id: startId, depth: 0 }];
+    while (queue.length > 0) {
+      const { id, depth } = queue.shift()!;
+      if (depth >= 2) continue;
+      for (const e of adj[id]) {
+        if (e.kind === 'runway' || e.kind === 'stand') continue;
+        const nbId = e.from === id ? e.to : e.from;
+        if (cluster.has(nbId)) continue;
+        const nb = nodes[nbId];
+        if (nb.kind === 'runway' || nb.kind === 'stand') continue;
+        if (Math.hypot(nb.x - startNode.x, nb.y - startNode.y) > 40) continue;
+        if (
+          nb.holdShortRunway === rRef &&
+          !toClearHs.has(nbId) &&
+          Math.sign(proj(rRef, nb.x, nb.y).signedPerpM) === startSign
+        ) {
+          cluster.add(nbId);
+        }
+        queue.push({ id: nbId, depth: depth + 1 });
+      }
+    }
+
+    if (cluster.size <= 1) continue;
+    // Keep the single best node: prefer absPerpM >= 50 (outermost if tied), closest to 60m
+    let bestId = startId;
+    const scoreNode = (nid: number): [number, number] => {
+      const perp = proj(rRef, nodes[nid].x, nodes[nid].y).absPerpM;
+      const tier = perp >= 50 ? 0 : 1;
+      return [tier, tier === 0 ? Math.abs(perp - HOLD_SHORT_TARGET_M) - perp * 0.001 : Math.abs(perp - HOLD_SHORT_TARGET_M)];
+    };
+    let bestScore = scoreNode(bestId);
+    for (const cid of cluster) {
+      const sc = scoreNode(cid);
+      if (sc[0] < bestScore[0] || (sc[0] === bestScore[0] && sc[1] < bestScore[1])) {
+        bestId = cid;
+        bestScore = sc;
+      }
+    }
+    for (const cid of cluster) {
+      if (cid !== bestId) {
+        nodes[cid].holdShortRunway = undefined;
+        holdShortSet.delete(cid);
+        toClearHs.add(cid);
+      }
+    }
+  }
+
   const holdShortNodeIds = Array.from(holdShortSet);
 
   // 7. Build RunwayEndInfo for both ends of each merged runway
@@ -753,26 +816,34 @@ export function buildGroundGraph(airport: AirportData, config?: AirportConfig): 
         return pool.filter((h) => Math.max(0, h.alongFromThreshM) <= minAlong + slackM);
       };
 
-      // Primary: outermost full-length threshold entry (0..250m from threshold end, -120m behind allowed)
+      // Primary: outermost full-length threshold entry on BOTH sides (0..250m from threshold end, -120m behind allowed)
       const nearThresh = allEndCandidates.filter(
         (h) => h.alongFromThreshM >= -120 && h.alongFromThreshM <= 250
       );
-      const nearThreshTerm = nearThresh.filter((h) => h.signedPerpM > 0);
+      const posSide = pickOutermostGroup(
+        nearThresh.filter((h) => h.signedPerpM > 0),
+        60
+      );
+      const negSide = pickOutermostGroup(
+        nearThresh.filter((h) => h.signedPerpM < 0),
+        60
+      );
 
-      let selectedDepHolds = pickOutermostGroup(nearThreshTerm, 60);
-      if (selectedDepHolds.length === 0) {
-        selectedDepHolds = pickOutermostGroup(nearThresh, 60);
-      }
+      let selectedDepHolds = [...posSide, ...negSide];
       if (selectedDepHolds.length === 0) {
         // Fallback for non-standard runway geometry: closest hold short(s) within first 25%
         const quarter = allEndCandidates.filter(
           (h) => h.alongFromThreshM >= -120 && h.alongFromThreshM <= line.lengthM * 0.25
         );
-        const quarterTerm = quarter.filter((h) => h.signedPerpM > 0);
-        selectedDepHolds = pickOutermostGroup(
-          quarterTerm.length > 0 ? quarterTerm : quarter,
+        const qPos = pickOutermostGroup(
+          quarter.filter((h) => h.signedPerpM > 0),
           80
         );
+        const qNeg = pickOutermostGroup(
+          quarter.filter((h) => h.signedPerpM < 0),
+          80
+        );
+        selectedDepHolds = [...qPos, ...qNeg];
       }
 
       // Compute entry alignment score from hold short toward this runway relative to takeoff direction

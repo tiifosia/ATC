@@ -5,6 +5,8 @@ import {
   renderGroundDynamicLayer,
   renderRoutingGraphOverlay,
   renderSectorDimmingOverlay,
+  resetLabelPlacementCache,
+  type TagHitRect,
 } from '../render/groundRenderer';
 import type { GroundSimulationEngine } from '../sim/groundEngine';
 import type {
@@ -76,6 +78,8 @@ export function RadarCanvas({
 
   const staticDirtyRef = useRef(true);
   const isDraggingRef = useRef(false);
+  const hasDraggedRef = useRef(false);
+  const lastTagRectsRef = useRef<TagHitRect[]>([]);
   const pointerDownPosRef = useRef({ x: 0, y: 0 });
   const lastPointerRef = useRef({ x: 0, y: 0 });
   const rafIdRef = useRef<number | null>(null);
@@ -86,9 +90,32 @@ export function RadarCanvas({
     targetPpm: number;
   } | null>(null);
 
+  // Sync latest props synchronously to refs so rAF/static redraws never lag a frame
+  layersRef.current = layers;
+  modeRef.current = mode;
+  sectorRef.current = sector;
+  sectorBoundsRef.current = sectorBounds;
+  airportConfigRef.current = airportConfig;
+  groundGraphRef.current = groundGraph;
+  groundEngineRef.current = groundEngine;
+  onGroundTickRef.current = onGroundSnapshotTick;
+
   useEffect(() => {
-    onGroundTickRef.current = onGroundSnapshotTick;
-  }, [onGroundSnapshotTick]);
+    resetLabelPlacementCache();
+    lastTagRectsRef.current = [];
+  }, [airport.meta.icao]);
+
+  useEffect(() => {
+    return () => {
+      if (offscreenRef.current) {
+        offscreenRef.current.width = 0;
+        offscreenRef.current.height = 0;
+        offscreenRef.current = null;
+      }
+      lastTagRectsRef.current = [];
+      resetLabelPlacementCache();
+    };
+  }, []);
 
   useEffect(() => {
     modeRef.current = mode;
@@ -182,7 +209,7 @@ export function RadarCanvas({
       if (modeRef.current === 'GROUND' && groundGraphRef.current && groundEngineRef.current) {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         const snap = groundEngineRef.current.getSnapshot();
-        renderGroundDynamicLayer(
+        lastTagRectsRef.current = renderGroundDynamicLayer(
           ctx,
           groundGraphRef.current,
           snap,
@@ -192,6 +219,8 @@ export function RadarCanvas({
           nowMs,
           airportConfigRef.current
         );
+      } else {
+        lastTagRectsRef.current = [];
       }
     },
     [renderStaticIfNeeded]
@@ -343,8 +372,17 @@ export function RadarCanvas({
       rafIdRef.current = window.requestAnimationFrame(tick);
     };
 
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        lastTime = performance.now();
+        lastUiTick = lastTime;
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
     rafIdRef.current = window.requestAnimationFrame(tick);
     return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (rafIdRef.current !== null) {
         window.cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
@@ -401,9 +439,22 @@ export function RadarCanvas({
       const cam = cameraRef.current;
       const snap = groundEngineRef.current.getSnapshot();
 
-      // 1. Hit-test aircraft within 20px screen radius
+      // 1. Hit-test rendered aircraft data tags first (top z-order first)
+      for (const rect of lastTagRectsRef.current) {
+        if (
+          sx >= rect.x &&
+          sx <= rect.x + rect.w &&
+          sy >= rect.y &&
+          sy <= rect.y + rect.h
+        ) {
+          onSelectAircraft?.(rect.id);
+          return;
+        }
+      }
+
+      // 2. Hit-test aircraft within 22px screen radius
       let closestAcId: string | null = null;
-      let closestAcDist = 20;
+      let closestAcDist = 22;
       for (const ac of snap.aircraft) {
         const [ax, ay] = worldToScreen(ac.x, ac.y, cam, width, height);
         const d = Math.hypot(ax - sx, ay - sy);
@@ -417,7 +468,7 @@ export function RadarCanvas({
         return;
       }
 
-      // 2. If an arrival needing/changing a gate is selected, hit-test unoccupied stands within 18px
+      // 3. If an arrival needing/changing a gate is selected, hit-test unoccupied stands within 18px
       const selected = snap.selectedAircraftId
         ? snap.aircraft.find((a) => a.id === snap.selectedAircraftId)
         : undefined;
@@ -450,6 +501,9 @@ export function RadarCanvas({
           return;
         }
       }
+
+      // 4. Empty radar click deselects
+      onSelectAircraft?.(null);
     },
     [onSelectAircraft, onAssignGate]
   );
@@ -458,10 +512,10 @@ export function RadarCanvas({
     if (e.button !== 0) return;
     animFocusRef.current = null;
     isDraggingRef.current = true;
+    hasDraggedRef.current = false;
     pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
     lastPointerRef.current = { x: e.clientX, y: e.clientY };
     e.currentTarget.setPointerCapture(e.pointerId);
-    e.currentTarget.style.cursor = 'grabbing';
   }, []);
 
   const handlePointerMove = useCallback(
@@ -474,18 +528,31 @@ export function RadarCanvas({
       const { width, height } = viewportRef.current;
 
       if (isDraggingRef.current) {
-        const dx = e.clientX - lastPointerRef.current.x;
-        const dy = e.clientY - lastPointerRef.current.y;
-        lastPointerRef.current = { x: e.clientX, y: e.clientY };
+        if (!hasDraggedRef.current) {
+          const moved = Math.hypot(
+            e.clientX - pointerDownPosRef.current.x,
+            e.clientY - pointerDownPosRef.current.y
+          );
+          if (moved >= CLICK_DRAG_THRESHOLD_PX) {
+            hasDraggedRef.current = true;
+            canvas.style.cursor = 'grabbing';
+            lastPointerRef.current = { x: e.clientX, y: e.clientY };
+          }
+        }
+        if (hasDraggedRef.current) {
+          const dx = e.clientX - lastPointerRef.current.x;
+          const dy = e.clientY - lastPointerRef.current.y;
+          lastPointerRef.current = { x: e.clientX, y: e.clientY };
 
-        const cam = cameraRef.current;
-        cameraRef.current = {
-          ...cam,
-          centerX: cam.centerX - dx / cam.pixelsPerMeter,
-          centerY: cam.centerY + dy / cam.pixelsPerMeter,
-        };
-        staticDirtyRef.current = true;
-        drawSingleFrame(performance.now());
+          const cam = cameraRef.current;
+          cameraRef.current = {
+            ...cam,
+            centerX: cam.centerX - dx / cam.pixelsPerMeter,
+            centerY: cam.centerY + dy / cam.pixelsPerMeter,
+          };
+          staticDirtyRef.current = true;
+          drawSingleFrame(performance.now());
+        }
       }
 
       const [wx, wy] = screenToWorld(sx, sy, cameraRef.current, width, height);
@@ -495,26 +562,34 @@ export function RadarCanvas({
     [emitReadout, drawSingleFrame]
   );
 
-  const endDrag = useCallback(
+  const handlePointerUp = useCallback(
     (e: React.PointerEvent<HTMLCanvasElement>) => {
       if (!isDraggingRef.current) return;
+      const wasDrag = hasDraggedRef.current;
       isDraggingRef.current = false;
+      hasDraggedRef.current = false;
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
       e.currentTarget.style.cursor = 'crosshair';
 
-      const moved = Math.hypot(
-        e.clientX - pointerDownPosRef.current.x,
-        e.clientY - pointerDownPosRef.current.y
-      );
-      if (moved < CLICK_DRAG_THRESHOLD_PX) {
+      if (!wasDrag) {
         const rect = e.currentTarget.getBoundingClientRect();
         handleCanvasClick(e.clientX - rect.left, e.clientY - rect.top);
       }
     },
     [handleCanvasClick]
   );
+
+  const handlePointerCancel = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!isDraggingRef.current) return;
+    isDraggingRef.current = false;
+    hasDraggedRef.current = false;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    e.currentTarget.style.cursor = 'crosshair';
+  }, []);
 
   const handlePointerLeave = useCallback(() => {
     if (!isDraggingRef.current) {
@@ -530,8 +605,8 @@ export function RadarCanvas({
         className="radar-canvas"
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
-        onPointerUp={endDrag}
-        onPointerCancel={endDrag}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
         onPointerLeave={handlePointerLeave}
       />
     </div>

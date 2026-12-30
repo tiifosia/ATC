@@ -254,8 +254,23 @@ function isAwaitingAtc(ac: Aircraft): boolean {
   );
 }
 
+export interface TagHitRect {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+const labelSlotCache = new Map<string, { ri: number; ci: number }>();
+
+export function resetLabelPlacementCache(): void {
+  labelSlotCache.clear();
+}
+
 /**
  * Dynamic 60fps overlay drawn on top of the cached static radar canvas during GROUND mode.
+ * Returns aircraft data tag bounding boxes in reverse draw order (selected tag first) for hit-testing.
  */
 export function renderGroundDynamicLayer(
   ctx: CanvasRenderingContext2D,
@@ -266,7 +281,7 @@ export function renderGroundDynamicLayer(
   height: number,
   nowMs: number,
   airportConfig?: AirportConfig
-): void {
+): TagHitRect[] {
   const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.008);
   const view = getViewBounds(camera, width, height, 60);
   const ppm = camera.pixelsPerMeter;
@@ -452,7 +467,8 @@ export function renderGroundDynamicLayer(
     const w1 = ctx.measureText(line1).width;
     ctx.font = '500 9px ui-monospace, SFMono-Regular, Menlo, monospace';
     const w2 = ctx.measureText(line2).width;
-    const tagW = Math.ceil(Math.max(w1, w2)) + 10;
+    // Quantize tag width up to 8px buckets so 9KT <-> 10KT transitions don't shift tags
+    const tagW = Math.ceil((Math.max(w1, w2) + 10) / 8) * 8;
 
     visibleItems.push({
       ac,
@@ -514,7 +530,12 @@ export function renderGroundDynamicLayer(
     drawJetIcon(ctx, sx, sy, ac.headingDeg, iconSize, roleColor, '#070B10');
   }
 
-  // Pass 2: Deterministic priority slot placement for label de-overlapping
+  // Pass 2: Deterministic hysteresis slot placement for flicker-free label de-overlapping
+  const liveIds = new Set(snapshot.aircraft.map((a) => a.id));
+  for (const cachedId of Array.from(labelSlotCache.keys())) {
+    if (!liveIds.has(cachedId)) labelSlotCache.delete(cachedId);
+  }
+
   const placementPriority = (item: VisibleAcItem): number => {
     if (item.isSelected) return 0;
     if (item.ac.incursionActive || item.ac.conflictLevel === 'conflict') return 1;
@@ -539,57 +560,97 @@ export function renderGroundDynamicLayer(
   const placedRects: Rect[] = [];
   const tagPad = 3;
 
-  for (const item of placementOrder) {
-    const { sx, sy, tagW } = item;
-    let bestRect: Rect = {
-      x: clampVal(sx + iconSize + 10, 4, width - tagW - 4),
-      y: clampVal(sy - tagH - 6, 4, height - tagH - 4),
+  const getSlotRect = (sx: number, sy: number, tagW: number, ri: number, ci: number): Rect => {
+    const r = radii[ri];
+    const dx = r * 0.85;
+    const dy = r * 0.45;
+    const coords: Array<[number, number]> = [
+      [sx + dx, sy - dy - tagH], // Top-Right
+      [sx + dx, sy + dy], // Bottom-Right
+      [sx - dx - tagW, sy - dy - tagH], // Top-Left
+      [sx - dx - tagW, sy + dy], // Bottom-Left
+      [sx + r, sy - tagH * 0.5], // Right
+      [sx - r - tagW, sy - tagH * 0.5], // Left
+      [sx - tagW * 0.5, sy - r - tagH], // Top
+      [sx - tagW * 0.5, sy + r], // Bottom
+    ];
+    return {
+      x: clampVal(coords[ci][0], 4, width - tagW - 4),
+      y: clampVal(coords[ci][1], 4, height - tagH - 4),
       w: tagW,
       h: tagH,
     };
+  };
+
+  const calcTotalOverlap = (cand: Rect, extraTagPad = 0): number => {
+    let total = 0;
+    const effPad = tagPad + extraTagPad;
+    for (let pi = 0; pi < placedRects.length; pi++) {
+      total += overlapArea(cand, placedRects[pi], effPad);
+    }
+    for (let ki = 0; ki < iconKeepouts.length; ki++) {
+      total += overlapArea(cand, iconKeepouts[ki], 2 + extraTagPad);
+    }
+    return total;
+  };
+
+  for (const item of placementOrder) {
+    const { ac, sx, sy, tagW } = item;
+    let bestRect: Rect = getSlotRect(sx, sy, tagW, 0, 0);
+    let bestRi = 0;
+    let bestCi = 0;
     let bestScore = Infinity;
     let foundClean = false;
 
+    const prevSlot = labelSlotCache.get(ac.id);
+    if (prevSlot && prevSlot.ri >= 0 && prevSlot.ri < radii.length && prevSlot.ci >= 0 && prevSlot.ci < 8) {
+      // 1. Only pull inward to a closer ring if it is completely clear with generous hysteresis margin
+      for (let ri = 0; ri < prevSlot.ri && !foundClean; ri++) {
+        for (let ci = 0; ci < 8; ci++) {
+          const cand = getSlotRect(sx, sy, tagW, ri, ci);
+          if (calcTotalOverlap(cand, 7) === 0) {
+            bestRect = cand;
+            bestRi = ri;
+            bestCi = ci;
+            foundClean = true;
+            break;
+          }
+        }
+      }
+      // 2. Otherwise keep the previous slot if it has zero overlap
+      if (!foundClean) {
+        const prevCand = getSlotRect(sx, sy, tagW, prevSlot.ri, prevSlot.ci);
+        if (calcTotalOverlap(prevCand, 0) === 0) {
+          bestRect = prevCand;
+          bestRi = prevSlot.ri;
+          bestCi = prevSlot.ci;
+          foundClean = true;
+        }
+      }
+    }
+
+    // 3. Fallback search across rings × 8 directions
     for (let ri = 0; ri < radii.length && !foundClean; ri++) {
-      const r = radii[ri];
-      const dx = r * 0.85;
-      const dy = r * 0.45;
-      const candidates: Array<[number, number]> = [
-        [sx + dx, sy - dy - tagH], // Top-Right
-        [sx + dx, sy + dy], // Bottom-Right
-        [sx - dx - tagW, sy - dy - tagH], // Top-Left
-        [sx - dx - tagW, sy + dy], // Bottom-Left
-        [sx + r, sy - tagH * 0.5], // Right
-        [sx - r - tagW, sy - tagH * 0.5], // Left
-        [sx - tagW * 0.5, sy - r - tagH], // Top
-        [sx - tagW * 0.5, sy + r], // Bottom
-      ];
-
-      for (let ci = 0; ci < candidates.length; ci++) {
-        const cx = clampVal(candidates[ci][0], 4, width - tagW - 4);
-        const cy = clampVal(candidates[ci][1], 4, height - tagH - 4);
-        const cand: Rect = { x: cx, y: cy, w: tagW, h: tagH };
-
-        let totalOverlap = 0;
-        for (let pi = 0; pi < placedRects.length; pi++) {
-          totalOverlap += overlapArea(cand, placedRects[pi], tagPad);
-        }
-        for (let ki = 0; ki < iconKeepouts.length; ki++) {
-          totalOverlap += overlapArea(cand, iconKeepouts[ki], 2);
-        }
-
+      for (let ci = 0; ci < 8; ci++) {
+        const cand = getSlotRect(sx, sy, tagW, ri, ci);
+        const totalOverlap = calcTotalOverlap(cand, 0);
         if (totalOverlap === 0) {
           bestRect = cand;
+          bestRi = ri;
+          bestCi = ci;
           foundClean = true;
           break;
         }
         if (totalOverlap < bestScore) {
           bestScore = totalOverlap;
           bestRect = cand;
+          bestRi = ri;
+          bestCi = ci;
         }
       }
     }
 
+    labelSlotCache.set(ac.id, { ri: bestRi, ci: bestCi });
     item.tx = bestRect.x;
     item.ty = bestRect.y;
     placedRects.push(bestRect);
@@ -597,11 +658,13 @@ export function renderGroundDynamicLayer(
 
   // Pass 3: Render leader lines & data tags (selected tag always on top)
   const tagDrawOrder = [...visibleItems].sort((a, b) => Number(a.isSelected) - Number(b.isSelected));
+  const hitRects: TagHitRect[] = [];
   ctx.textAlign = 'left';
   ctx.textBaseline = 'top';
 
   for (const item of tagDrawOrder) {
     const { ac, sx, sy, isSelected, awaiting, roleColor, line1, line2, tagW, tx, ty } = item;
+    hitRects.push({ id: ac.id, x: tx, y: ty, w: tagW, h: tagH });
 
     // Leader line from aircraft icon toward nearest perimeter point on tag box
     const ax = clampVal(sx, tx, tx + tagW);
@@ -650,4 +713,5 @@ export function renderGroundDynamicLayer(
     ctx.fillText(line2, tx + 6, ty + 14);
   }
   ctx.restore();
+  return hitRects.reverse();
 }

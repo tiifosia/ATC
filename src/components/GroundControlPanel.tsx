@@ -136,11 +136,7 @@ export function GroundControlPanel({
     return null;
   };
 
-  const canAutoGate =
-    selected?.role === 'ARR' &&
-    (selected.phase === 'WAIT_GATE' ||
-      selected.phase === 'TAXI_IN' ||
-      selected.phase === 'HOLD_SHORT_CROSS');
+  const canAutoGate = selected?.role === 'ARR' && selected.phase === 'WAIT_GATE';
   const canPushback = selected?.role === 'DEP' && selected.phase === 'REQ_PUSHBACK';
   const canTaxiDep =
     selected?.role === 'DEP' &&
@@ -298,12 +294,24 @@ export function GroundControlPanel({
                         key={rwy}
                         type="button"
                         className="gc-btn gc-btn-dep"
-                        disabled={!canTaxiDep}
+                        disabled={
+                          !canTaxiDep ||
+                          (selected.phase === 'TAXI_OUT' && selected.assignedRunway === rwy)
+                        }
                         onClick={() => onTaxiRunway(selected.id, rwy)}
                       >
                         TAXI {rwy}
                       </button>
                     ))}
+                    {canCross && (
+                      <button
+                        type="button"
+                        className="gc-btn gc-btn-warn"
+                        onClick={() => onCrossRunway(selected.id)}
+                      >
+                        CROSS {selected.holdShortRunwayLabel ?? 'RWY'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="gc-btn gc-btn-go"

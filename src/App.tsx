@@ -93,6 +93,7 @@ export function App() {
   );
 
   const focusSeqRef = useRef(1);
+  const loadReqIdRef = useRef(0);
   const layersWrapRef = useRef<HTMLDivElement | null>(null);
   const airportWrapRef = useRef<HTMLDivElement | null>(null);
   const airportSearchRef = useRef<HTMLInputElement | null>(null);
@@ -113,6 +114,11 @@ export function App() {
   const airportConfig: AirportConfig = useMemo(
     () => getAirportConfig(selectedIcao),
     [selectedIcao]
+  );
+
+  const loadedAirportConfig: AirportConfig = useMemo(
+    () => (airport ? getAirportConfig(airport.meta.icao) : airportConfig),
+    [airport, airportConfig]
   );
 
   const airportsByRegion = useMemo(() => {
@@ -168,12 +174,14 @@ export function App() {
     };
   }, [layersOpen, airportMenuOpen]);
 
-  // Lazy-load airport JSON + cache data & built GroundGraph per ICAO
+  // Lazy-load airport JSON + cache data & built GroundGraph per ICAO (with AbortController race guard)
   useEffect(() => {
-    let active = true;
+    const reqId = ++loadReqIdRef.current;
+    const controller = new AbortController();
     const cfg = getAirportConfig(selectedIcao);
 
     const activateAirport = (data: AirportData) => {
+      if (reqId !== loadReqIdRef.current) return;
       let graph = graphCacheRef.current.get(cfg.icao);
       if (!graph) {
         graph = buildGroundGraph(data, cfg);
@@ -189,7 +197,7 @@ export function App() {
     if (cached) {
       activateAirport(cached);
       return () => {
-        active = false;
+        controller.abort();
       };
     }
 
@@ -197,24 +205,25 @@ export function App() {
     setError(null);
     const dataUrl = `${import.meta.env.BASE_URL}${cfg.dataFile}`;
 
-    fetch(dataUrl)
+    fetch(dataUrl, { signal: controller.signal })
       .then((res) => {
         if (!res.ok) throw new Error(`Failed to load ${cfg.icao} data (HTTP ${res.status})`);
         return res.json() as Promise<AirportData>;
       })
       .then((data) => {
-        if (!active) return;
+        if (reqId !== loadReqIdRef.current) return;
         airportCacheRef.current.set(cfg.icao, data);
         activateAirport(data);
       })
       .catch((err: unknown) => {
-        if (!active) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (reqId !== loadReqIdRef.current) return;
         setLoadingIcao(null);
         setError(err instanceof Error ? err.message : `Unknown error loading ${cfg.icao}`);
       });
 
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [selectedIcao]);
 
@@ -299,10 +308,12 @@ export function App() {
   }, []);
 
   const handleSetFlow = useCallback((flow: FlowDirection) => {
+    setFocusTarget(null);
     engineRef.current?.setFlow(flow);
   }, []);
 
   const handleSetSector = useCallback((sector: ControlSector) => {
+    setFocusTarget(null);
     engineRef.current?.setSector(sector);
   }, []);
 
@@ -321,6 +332,7 @@ export function App() {
   }, []);
 
   const handleResetGround = useCallback(() => {
+    setFocusTarget(null);
     engineRef.current?.reset();
   }, []);
 
@@ -350,20 +362,23 @@ export function App() {
   const sectorBounds = useMemo(() => {
     if (
       mode !== 'GROUND' ||
-      !airportConfig.supportsSector ||
+      !loadedAirportConfig.supportsSector ||
       !groundGraph ||
-      !airport ||
-      airport.meta.icao !== airportConfig.icao
+      !airport
     ) {
       return null;
     }
+    const sec =
+      groundSnapshot?.icao === loadedAirportConfig.icao
+        ? groundSnapshot.sector
+        : loadedAirportConfig.defaultSector;
     return computeSectorBounds(
       groundGraph,
       airport.meta.boundsMeters,
-      activeSector,
-      airportConfig
+      sec,
+      loadedAirportConfig
     );
-  }, [mode, airportConfig, groundGraph, airport, activeSector]);
+  }, [mode, loadedAirportConfig, groundGraph, airport, groundSnapshot?.icao, groundSnapshot?.sector]);
 
   return (
     <div className="app-shell">
@@ -567,7 +582,7 @@ export function App() {
         ) : (
           <div className="tb-section tb-right">
             <span className="tb-viewer-meta">
-              {airportConfig.localName} · {airportConfig.name.toUpperCase()} · RWY{' '}
+              {loadedAirportConfig.localName} · {loadedAirportConfig.name.toUpperCase()} · RWY{' '}
               {airport?.meta.counts.runways ?? '-'} · TWY {airport?.meta.counts.taxiways ?? '-'}
             </span>
           </div>
@@ -580,15 +595,19 @@ export function App() {
           {airport && (
             <RadarCanvas
               airport={airport}
-              airportConfig={airportConfig}
+              airportConfig={loadedAirportConfig}
               layers={layers}
               resetSignal={resetSignal}
               onReadoutChange={setReadout}
               mode={mode}
-              sector={activeSector}
+              sector={
+                loadedAirportConfig.supportsSector && groundSnapshot?.icao === loadedAirportConfig.icao
+                  ? groundSnapshot.sector
+                  : loadedAirportConfig.defaultSector
+              }
               sectorBounds={sectorBounds}
               groundGraph={groundGraph}
-              groundEngine={isSnapshotCurrent ? engineRef.current : null}
+              groundEngine={groundSnapshot?.icao === loadedAirportConfig.icao ? engineRef.current : null}
               onGroundSnapshotTick={handleGroundTick}
               onSelectAircraft={handleSelectAircraft}
               onAssignGate={handleAssignGateToSelected}

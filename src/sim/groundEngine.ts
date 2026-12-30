@@ -32,9 +32,9 @@ const MAX_RADIO_LOG = 80;
 // Taxiway following AI constants (prevents rear-end collisions on taxiways while keeping
 // runway incursions and head-on/crossing conflicts under ATC responsibility)
 const FOLLOW_DETECT_M = 110;
-const FOLLOW_STOP_M = 58;
-const FOLLOW_RESUME_M = 72;
-const FOLLOW_CONE_DEG = 35;
+const FOLLOW_STOP_M = 52;
+const FOLLOW_RESUME_M = 64;
+const FOLLOW_CONE_DEG = 30;
 const FOLLOW_SAME_DIR_DEG = 50;
 const FOLLOW_STATIONARY_MAX_DEG = 125;
 
@@ -45,6 +45,10 @@ interface InternalAircraft extends Aircraft {
   onRunwayCenterline: boolean;
   /** Runway ref currently being vacated/crossed so we don't double-trigger on the same crossing */
   lastRunwayHoldCleared?: string;
+  yieldTargetId?: string;
+  yieldStuckSec: number;
+  deadlockBypassTargetId?: string;
+  deadlockBypassTimerSec: number;
 }
 
 function normalizeAngleDiff(fromDeg: number, toDeg: number): number {
@@ -662,6 +666,8 @@ export class GroundSimulationEngine {
         parkedTimerSec: 0,
         airborneTimerSec: 0,
         onRunwayCenterline: true,
+        yieldStuckSec: 0,
+        deadlockBypassTimerSec: 0,
       };
       this.aircraft.push(ac);
       this.logRadio('PILOT', callsign, `TOUCHDOWN RWY ${desig}, LANDING ROLL`);
@@ -706,13 +712,16 @@ export class GroundSimulationEngine {
       for (const desig of depRunways) {
         const end = this.graph.runwayEnds.get(desig);
         if (!end || end.departureHoldNodeIds.length === 0) continue;
-        const p = findGroundPath(this.graph, stand.taxiNodeId, end.departureHoldNodeIds[0], {
-          avoidRunwayRefs: this.allRunwayRefs,
-        });
-        if (p && p.length >= 2) {
-          reachable = true;
-          break;
+        for (const holdNodeId of end.departureHoldNodeIds.slice(0, 4)) {
+          const p = findGroundPath(this.graph, stand.taxiNodeId, holdNodeId, {
+            avoidRunwayRefs: this.allRunwayRefs,
+          });
+          if (p && p.length >= 2) {
+            reachable = true;
+            break;
+          }
         }
+        if (reachable) break;
       }
       if (!reachable) continue;
 
@@ -752,6 +761,8 @@ export class GroundSimulationEngine {
         parkedTimerSec: 0,
         airborneTimerSec: 0,
         onRunwayCenterline: false,
+        yieldStuckSec: 0,
+        deadlockBypassTimerSec: 0,
       };
       this.aircraft.push(ac);
       this.logRadio('PILOT', callsign, `AT STAND ${stand.ref}, REQ PUSHBACK`);
@@ -765,6 +776,13 @@ export class GroundSimulationEngine {
     const ac = this.aircraft.find((a) => a.id === aircraftId);
     if (!ac || ac.role !== 'ARR') return false;
     if (ac.phase !== 'WAIT_GATE' && ac.phase !== 'TAXI_IN' && ac.phase !== 'HOLD_SHORT_CROSS') {
+      return false;
+    }
+
+    if (standId && standId === ac.assignedStandId && ac.phase === 'TAXI_IN') {
+      return false;
+    }
+    if (!standId && ac.phase === 'TAXI_IN') {
       return false;
     }
 
@@ -839,6 +857,7 @@ export class GroundSimulationEngine {
     const ac = this.aircraft.find((a) => a.id === aircraftId);
     if (!ac || ac.role !== 'DEP') return false;
     if (ac.phase !== 'WAIT_TAXI_OUT' && ac.phase !== 'TAXI_OUT') return false;
+    if (ac.phase === 'TAXI_OUT' && ac.assignedRunway === runwayDesignator) return false;
 
     const end = this.graph.runwayEnds.get(runwayDesignator);
     if (!end || end.departureHoldNodeIds.length === 0) return false;
@@ -853,13 +872,25 @@ export class GroundSimulationEngine {
         });
         if (!path || path.length < 1) continue;
         let len = 0;
+        let rwyEdgeCount = 0;
         for (let i = 1; i < path.length; i++) {
           const a = this.graph.nodes[path[i - 1]];
           const b = this.graph.nodes[path[i]];
           len += Math.hypot(b.x - a.x, b.y - a.y);
+          if (a.kind === 'runway' || b.kind === 'runway') {
+            rwyEdgeCount++;
+          } else {
+            const e = this.graph.adj[a.id].find(
+              (edge) =>
+                (edge.from === a.id && edge.to === b.id) ||
+                (edge.from === b.id && edge.to === a.id)
+            );
+            if (e?.kind === 'runway') rwyEdgeCount++;
+          }
         }
-        if (len < bestCost) {
-          bestCost = len;
+        const cost = len + rwyEdgeCount * 10000;
+        if (cost < bestCost) {
+          bestCost = cost;
           bestPath = path;
         }
       }
@@ -1073,7 +1104,14 @@ export class GroundSimulationEngine {
         const arrCount = this.aircraft.filter((a) => a.role === 'ARR').length;
         const depCount = this.aircraft.filter((a) => a.role === 'DEP').length;
         if (arrCount <= depCount) {
-          if (!this.spawnArrival()) this.spawnDeparture();
+          if (!this.spawnArrival()) {
+            // Mixed-mode runway temporarily busy: don't starve arrivals by endlessly spawning departures
+            if (depCount >= arrCount + 2) {
+              this.spawnTimerSec = Math.max(0, this.nextSpawnDelaySec - 3);
+            } else {
+              this.spawnDeparture();
+            }
+          }
         } else {
           if (!this.spawnDeparture()) this.spawnArrival();
         }
@@ -1135,6 +1173,7 @@ export class GroundSimulationEngine {
       if (this.selectedAircraftId && toRemove.has(this.selectedAircraftId)) {
         this.selectedAircraftId = this.aircraft[0]?.id ?? null;
       }
+      this.emitImmediate();
     }
 
     this.evaluateSafety();
@@ -1152,18 +1191,59 @@ export class GroundSimulationEngine {
     return dist;
   }
 
-  private applyTaxiwayFollowing(ac: InternalAircraft, baseMaxSpd: number): number {
+  private phaseYieldPriority(ac: InternalAircraft): number {
+    if (ac.phase === 'VACATING') return 0;
+    if (ac.phase === 'TAXI_IN') return 1;
+    return 2;
+  }
+
+  private hasHigherPriority(a: InternalAircraft, b: InternalAircraft): boolean {
+    const pa = this.phaseYieldPriority(a);
+    const pb = this.phaseYieldPriority(b);
+    if (pa !== pb) return pa < pb;
+    const da = this.remainingPathDistance(a);
+    const db = this.remainingPathDistance(b);
+    if (Math.abs(da - db) > 1e-3) return da < db;
+    return a.id < b.id;
+  }
+
+  private applyTaxiwayFollowing(
+    ac: InternalAircraft,
+    baseMaxSpd: number,
+    dt: number
+  ): number {
+    if (ac.deadlockBypassTimerSec > 0) {
+      ac.deadlockBypassTimerSec = Math.max(0, ac.deadlockBypassTimerSec - dt);
+      if (ac.deadlockBypassTimerSec <= 0) {
+        ac.deadlockBypassTargetId = undefined;
+      }
+    }
+
+    // Never halt on top of an active runway strip while yielding to traffic ahead
+    for (const rRef of this.activeFlowRunwayRefs) {
+      const p = projectPointToRunway(this.graph, rRef, ac.x, ac.y);
+      if (p.alongFrac >= -0.02 && p.alongFrac <= 1.02 && p.absPerpM < 45) {
+        ac.yieldingToTraffic = false;
+        ac.yieldTargetId = undefined;
+        ac.yieldStuckSec = 0;
+        return baseMaxSpd;
+      }
+    }
+
     const nextNode = this.graph.nodes[ac.pathNodeIds[ac.pathIndex + 1]];
     const travelHdg = nextNode
       ? headingFromVector(nextNode.x - ac.x, nextNode.y - ac.y)
       : ac.headingDeg;
 
     let minDist = Infinity;
-    let leaderSpeed = 0;
+    let bestLeader: InternalAircraft | null = null;
 
     for (let i = 0; i < this.aircraft.length; i++) {
       const other = this.aircraft[i];
       if (other.id === ac.id) continue;
+      if (ac.deadlockBypassTargetId === other.id && ac.deadlockBypassTimerSec > 0) {
+        continue;
+      }
       // Ignore airborne, parked, or runway-rolling traffic (incursions remain ATC responsibility)
       if (
         other.phase === 'AIRBORNE' ||
@@ -1191,38 +1271,143 @@ export class GroundSimulationEngine {
 
       if (dist < minDist) {
         minDist = dist;
-        leaderSpeed = other.speedMps;
+        bestLeader = other;
       }
     }
 
-    if (!Number.isFinite(minDist)) {
+    if (!bestLeader || !Number.isFinite(minDist)) {
       ac.yieldingToTraffic = false;
+      ac.yieldTargetId = undefined;
+      ac.yieldStuckSec = 0;
       return baseMaxSpd;
     }
 
-    const stopThreshold = ac.yieldingToTraffic ? FOLLOW_RESUME_M : FOLLOW_STOP_M;
-    if (minDist <= stopThreshold) {
-      ac.yieldingToTraffic = true;
-      return 0;
+    // Cycle detection along yieldTargetId chain (up to 16 hops)
+    const acById = new Map<string, InternalAircraft>();
+    for (const a of this.aircraft) acById.set(a.id, a);
+
+    const cycleMembers: InternalAircraft[] = [];
+    let foundCycle = false;
+    if (bestLeader.yieldingToTraffic && bestLeader.yieldTargetId === ac.id) {
+      foundCycle = true;
+      cycleMembers.push(bestLeader);
+    } else {
+      const visited = new Set<string>([ac.id]);
+      let cur: InternalAircraft | undefined = bestLeader;
+      for (let hop = 0; hop < 16 && cur; hop++) {
+        if (visited.has(cur.id)) {
+          if (cur.id === ac.id) foundCycle = true;
+          break;
+        }
+        visited.add(cur.id);
+        cycleMembers.push(cur);
+        if (!cur.yieldTargetId) break;
+        if (cur.yieldTargetId === ac.id) {
+          foundCycle = true;
+          break;
+        }
+        cur = acById.get(cur.yieldTargetId);
+      }
     }
 
-    const ratio = (minDist - FOLLOW_STOP_M) / (FOLLOW_DETECT_M - FOLLOW_STOP_M);
-    let capped = Math.min(baseMaxSpd, Math.max(0, ratio * baseMaxSpd));
-    if (minDist < 82) {
-      capped = Math.min(capped, leaderSpeed + 1.5);
+    if (foundCycle) {
+      const winsAll = cycleMembers.every((m) => this.hasHigherPriority(ac, m));
+      if (winsAll) {
+        ac.deadlockBypassTargetId = bestLeader.id;
+        ac.deadlockBypassTimerSec = 5;
+        ac.yieldTargetId = undefined;
+        ac.yieldingToTraffic = false;
+        ac.yieldStuckSec = 0;
+        return baseMaxSpd;
+      }
     }
-    ac.yieldingToTraffic = capped < baseMaxSpd * 0.55;
+
+    const leaderSpeed = bestLeader.speedMps;
+    const stopThreshold = ac.yieldingToTraffic ? FOLLOW_RESUME_M : FOLLOW_STOP_M;
+    let capped = baseMaxSpd;
+    let isStoppedOrHeavyYield = false;
+
+    if (minDist <= stopThreshold) {
+      ac.yieldingToTraffic = true;
+      capped = 0;
+      isStoppedOrHeavyYield = true;
+    } else {
+      const ratio = (minDist - FOLLOW_STOP_M) / (FOLLOW_DETECT_M - FOLLOW_STOP_M);
+      capped = Math.min(baseMaxSpd, Math.max(0, ratio * baseMaxSpd));
+      if (minDist < 82) {
+        capped = Math.min(capped, leaderSpeed + 1.5);
+      }
+      ac.yieldingToTraffic = capped < baseMaxSpd * 0.55;
+      isStoppedOrHeavyYield = capped < 1.0;
+    }
+
+    if (isStoppedOrHeavyYield) {
+      ac.yieldTargetId = bestLeader.id;
+      const leaderWaitingAtc =
+        bestLeader.manualHold ||
+        bestLeader.phase === 'HOLD_SHORT_DEP' ||
+        bestLeader.phase === 'HOLD_SHORT_CROSS' ||
+        bestLeader.phase === 'WAIT_GATE' ||
+        bestLeader.phase === 'WAIT_TAXI_OUT';
+      if (!leaderWaitingAtc && bestLeader.speedMps < 0.8) {
+        ac.yieldStuckSec += dt;
+        const shouldBreak =
+          (ac.yieldStuckSec >= 8 && this.hasHigherPriority(ac, bestLeader)) ||
+          ac.yieldStuckSec >= 14;
+        if (shouldBreak) {
+          ac.deadlockBypassTargetId = bestLeader.id;
+          ac.deadlockBypassTimerSec = 6;
+          ac.yieldStuckSec = 0;
+          ac.yieldingToTraffic = false;
+          ac.yieldTargetId = undefined;
+          return baseMaxSpd;
+        }
+      } else {
+        ac.yieldStuckSec = 0;
+      }
+    } else {
+      ac.yieldTargetId = undefined;
+      ac.yieldStuckSec = 0;
+    }
+
     return capped;
   }
 
-  private computeTargetSpeed(ac: InternalAircraft): number {
+  private computeLookAheadHeading(ac: InternalAircraft, lookAheadM = 14): number | null {
+    let acc = 0;
+    let prevX = ac.x;
+    let prevY = ac.y;
+    let targetX = ac.x;
+    let targetY = ac.y;
+    for (let i = ac.pathIndex + 1; i < ac.pathNodeIds.length; i++) {
+      const n = this.graph.nodes[ac.pathNodeIds[i]];
+      if (!n) break;
+      const seg = Math.hypot(n.x - prevX, n.y - prevY);
+      acc += seg;
+      targetX = n.x;
+      targetY = n.y;
+      prevX = n.x;
+      prevY = n.y;
+      if (acc >= lookAheadM) break;
+    }
+    const dx = targetX - ac.x;
+    const dy = targetY - ac.y;
+    if (Math.hypot(dx, dy) < 0.05) return null;
+    return headingFromVector(dx, dy);
+  }
+
+  private computeTargetSpeed(ac: InternalAircraft, dt: number): number {
     if (ac.phase === 'PUSHBACK') {
       ac.yieldingToTraffic = false;
+      ac.yieldTargetId = undefined;
+      ac.yieldStuckSec = 0;
       return 3.5;
     }
 
     if (ac.phase === 'LANDING_ROLL') {
       ac.yieldingToTraffic = false;
+      ac.yieldTargetId = undefined;
+      ac.yieldStuckSec = 0;
       // Smooth deceleration down to 14 m/s as approaching the exit node
       let distToExit = 0;
       let started = false;
@@ -1243,11 +1428,13 @@ export class GroundSimulationEngine {
     if (ac.phase === 'VACATING') {
       const rem = this.remainingPathDistance(ac);
       const baseSpd = Math.max(3.5, Math.min(13, 3 + Math.sqrt(rem * 1.2)));
-      return this.applyTaxiwayFollowing(ac, baseSpd);
+      return this.applyTaxiwayFollowing(ac, baseSpd, dt);
     }
 
     if (ac.phase === 'LINEUP_TAKEOFF') {
       ac.yieldingToTraffic = false;
+      ac.yieldTargetId = undefined;
+      ac.yieldStuckSec = 0;
       const curNode = this.graph.nodes[ac.pathNodeIds[ac.pathIndex]];
       if (curNode?.kind === 'runway' || ac.onRunwayCenterline) {
         ac.onRunwayCenterline = true;
@@ -1261,6 +1448,8 @@ export class GroundSimulationEngine {
     const nextNode = this.graph.nodes[ac.pathNodeIds[ac.pathIndex + 1]];
     if (!curNode || !nextNode) {
       ac.yieldingToTraffic = false;
+      ac.yieldTargetId = undefined;
+      ac.yieldStuckSec = 0;
       return 0;
     }
 
@@ -1280,11 +1469,11 @@ export class GroundSimulationEngine {
     // Slow smoothly when approaching destination
     const rem = this.remainingPathDistance(ac);
     if (rem < 45) maxSpd = Math.min(maxSpd, Math.max(3.5, 2.5 + rem * 0.18));
-    return this.applyTaxiwayFollowing(ac, maxSpd);
+    return this.applyTaxiwayFollowing(ac, maxSpd, dt);
   }
 
   private advanceAlongPath(ac: InternalAircraft, dt: number): void {
-    const targetSpeed = this.computeTargetSpeed(ac);
+    const targetSpeed = this.computeTargetSpeed(ac, dt);
 
     if (ac.phase === 'LINEUP_TAKEOFF' && ac.onRunwayCenterline) {
       ac.speedMps = Math.min(targetSpeed, ac.speedMps + 2.6 * dt);
@@ -1322,13 +1511,13 @@ export class GroundSimulationEngine {
 
       if (segDist > 0.01) {
         if (ac.phase !== 'PUSHBACK') {
-          const targetHdg = headingFromVector(dx, dy);
+          const targetHdg = this.computeLookAheadHeading(ac, 14) ?? headingFromVector(dx, dy);
           ac.headingDeg = lerpHeading(ac.headingDeg, targetHdg, 140 * dt);
         }
       }
 
       if (remainingDist < segDist) {
-        const ratio = remainingDist / segDist;
+        const ratio = segDist > 1e-6 ? remainingDist / segDist : 0;
         ac.x += dx * ratio;
         ac.y += dy * ratio;
         remainingDist = 0;
@@ -1336,8 +1525,10 @@ export class GroundSimulationEngine {
       }
 
       // Arrived at nextNodeId
-      ac.x = nextNode.x;
-      ac.y = nextNode.y;
+      ac.x = Number.isFinite(nextNode.x) ? nextNode.x : ac.x;
+      ac.y = Number.isFinite(nextNode.y) ? nextNode.y : ac.y;
+      if (!Number.isFinite(ac.headingDeg)) ac.headingDeg = 0;
+      if (!Number.isFinite(ac.speedMps)) ac.speedMps = 0;
       ac.currentNodeId = nextNodeId;
       ac.pathIndex++;
       remainingDist -= segDist;
@@ -1374,7 +1565,7 @@ export class GroundSimulationEngine {
         const afterNode = this.graph.nodes[ac.pathNodeIds[ac.pathIndex + 1]];
         const curPerp = projectPointToRunway(this.graph, rRef, nextNode.x, nextNode.y).absPerpM;
         const afterPerp = projectPointToRunway(this.graph, rRef, afterNode.x, afterNode.y).absPerpM;
-        const enteringRunway = afterPerp < curPerp && afterPerp < 55;
+        const enteringRunway = curPerp >= 44 && afterPerp < curPerp && afterPerp < 55;
 
         if (!alreadyCleared && enteringRunway) {
           const label = this.activeRunwayDesignator(rRef);
@@ -1411,6 +1602,10 @@ export class GroundSimulationEngine {
 
   private handlePathCompleted(ac: InternalAircraft): void {
     ac.speedMps = 0;
+    ac.yieldTargetId = undefined;
+    ac.yieldStuckSec = 0;
+    ac.deadlockBypassTargetId = undefined;
+    ac.deadlockBypassTimerSec = 0;
 
     if (ac.phase === 'VACATING' || ac.phase === 'LANDING_ROLL') {
       ac.onRunwayCenterline = false;
