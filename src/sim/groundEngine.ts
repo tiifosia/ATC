@@ -18,7 +18,12 @@ import {
   type StandInfo,
   type TrafficDifficulty,
 } from '../types/ground';
-import { findGroundPath, headingFromVector, projectPointToRunway } from './groundGraph';
+import {
+  findGroundPath,
+  headingFromVector,
+  projectPointToRunway,
+  turnAngleDeg,
+} from './groundGraph';
 
 const SUBSTEP_MAX_SEC = 0.04;
 const MAX_REAL_DT_SEC = 0.05;
@@ -419,7 +424,50 @@ export class GroundSimulationEngine {
     if (!end || end.orderedRunwayNodeIds.length < 3) return null;
 
     const rwyNodes = end.orderedRunwayNodeIds;
-    const candidates: Array<{ rwyIdx: number; firstTaxiId: number; score: number }> = [];
+    const rvx = end.farEnd[0] - end.threshold[0];
+    const rvy = end.farEnd[1] - end.threshold[1];
+
+    interface ExitCand {
+      rwyIdx: number;
+      firstTaxiId: number;
+      score: number;
+    }
+
+    const candidates: ExitCand[] = [];
+    const endTurnpadFallbacks: ExitCand[] = [];
+
+    const walkTurnoutVector = (rwyNodeId: number, firstTaxiId: number): [number, number] => {
+      const origin = this.graph.nodes[rwyNodeId];
+      let prevId = rwyNodeId;
+      let curId = firstTaxiId;
+      let traveled = Math.hypot(
+        this.graph.nodes[curId].x - origin.x,
+        this.graph.nodes[curId].y - origin.y
+      );
+      let hops = 0;
+      while (traveled < 30 && hops < 8) {
+        const cont: number[] = [];
+        for (const e of this.graph.adj[curId]) {
+          if (e.kind === 'runway' || e.kind === 'stand') continue;
+          const nbId = e.from === curId ? e.to : e.from;
+          if (nbId === prevId) continue;
+          const nb = this.graph.nodes[nbId];
+          if (nb.kind === 'runway' || nb.kind === 'stand') continue;
+          cont.push(nbId);
+        }
+        if (cont.length !== 1) break;
+        const nextId = cont[0];
+        traveled += Math.hypot(
+          this.graph.nodes[nextId].x - this.graph.nodes[curId].x,
+          this.graph.nodes[nextId].y - this.graph.nodes[curId].y
+        );
+        prevId = curId;
+        curId = nextId;
+        hops++;
+      }
+      const endNode = this.graph.nodes[curId];
+      return [endNode.x - origin.x, endNode.y - origin.y];
+    };
 
     for (let i = 1; i < rwyNodes.length - 1; i++) {
       const nid = rwyNodes[i];
@@ -434,81 +482,123 @@ export class GroundSimulationEngine {
         if (nb.kind === 'runway' || nb.kind === 'stand') continue;
         const nbProj = projectPointToRunway(this.graph, end.runwayRef, nb.x, nb.y);
         if (nbProj.signedPerpM <= 1) continue; // Move toward terminal side
-        const distScore = Math.abs(fracFromThreshold - 0.62);
+
+        const degImmediate = turnAngleDeg(rvx, rvy, nb.x - n.x, nb.y - n.y);
+        const [bx, by] = walkTurnoutVector(nid, nbId);
+        const degBranch = turnAngleDeg(rvx, rvy, bx, by);
+        const exitDeg = Math.max(degImmediate, degBranch);
+
+        if (degImmediate > 105 || degBranch > 105) {
+          // Only keep end-of-runway turnpads as last-resort fallback if zero <=105° exits exist
+          if (fracFromThreshold >= 0.90) {
+            endTurnpadFallbacks.push({
+              rwyIdx: i,
+              firstTaxiId: nbId,
+              score: Math.abs(1.0 - fracFromThreshold) + exitDeg * 0.01,
+            });
+          }
+          continue;
+        }
+
+        const anglePenalty =
+          exitDeg <= 55 ? 0 : 0.18 + ((exitDeg - 55) / 50) * 0.25;
+        const distScore = Math.abs(fracFromThreshold - 0.62) + anglePenalty;
         candidates.push({ rwyIdx: i, firstTaxiId: nbId, score: distScore });
       }
     }
 
     candidates.sort((a, b) => a.score - b.score);
+    endTurnpadFallbacks.sort((a, b) => a.score - b.score);
 
-    for (const cand of candidates) {
-      const exitNodeId = rwyNodes[cand.rwyIdx];
-      // BFS out along non-runway edges toward a safe vacated position (90..185m from arr runway, >=85m from other runways)
-      const seen = new Set<number>([exitNodeId, cand.firstTaxiId]);
-      const parent = new Map<number, number>([[cand.firstTaxiId, exitNodeId]]);
-      const queue: Array<{ id: number; depth: number }> = [{ id: cand.firstTaxiId, depth: 1 }];
-      let foundVacated: number | null = null;
+    const tryExitCandidates = (
+      pool: ExitCand[],
+      enforceTurnLimit: boolean
+    ): { fullPath: number[]; exitNodeId: number; vacatedNodeId: number } | null => {
+      for (const cand of pool) {
+        const exitNodeId = rwyNodes[cand.rwyIdx];
+        // BFS out along non-runway edges toward a safe vacated position (90..185m from arr runway, >=85m from other runways)
+        const seen = new Set<number>([exitNodeId, cand.firstTaxiId]);
+        const parent = new Map<number, number>([[cand.firstTaxiId, exitNodeId]]);
+        const queue: Array<{ id: number; prevId: number; depth: number }> = [
+          { id: cand.firstTaxiId, prevId: exitNodeId, depth: 1 },
+        ];
+        let foundVacated: number | null = null;
 
-      while (queue.length > 0 && foundVacated === null) {
-        const { id, depth } = queue.shift()!;
-        const n = this.graph.nodes[id];
-        const pArr = projectPointToRunway(this.graph, end.runwayRef, n.x, n.y);
+        while (queue.length > 0 && foundVacated === null) {
+          const { id, prevId, depth } = queue.shift()!;
+          const n = this.graph.nodes[id];
+          const prevNode = this.graph.nodes[prevId];
+          const pArr = projectPointToRunway(this.graph, end.runwayRef, n.x, n.y);
 
-        if (pArr.signedPerpM >= 90 && pArr.absPerpM <= 185) {
-          let clearOfOthers = true;
-          for (const otherRef of this.activeFlowRunwayRefs) {
-            if (otherRef === end.runwayRef) continue;
-            const pO = projectPointToRunway(this.graph, otherRef, n.x, n.y);
-            if (pO.alongFrac >= -0.04 && pO.alongFrac <= 1.04 && pO.absPerpM < 85) {
-              clearOfOthers = false;
-              break;
+          if (pArr.signedPerpM >= 90 && pArr.absPerpM <= 185) {
+            let clearOfOthers = true;
+            for (const otherRef of this.activeFlowRunwayRefs) {
+              if (otherRef === end.runwayRef) continue;
+              const pO = projectPointToRunway(this.graph, otherRef, n.x, n.y);
+              if (pO.alongFrac >= -0.04 && pO.alongFrac <= 1.04 && pO.absPerpM < 85) {
+                clearOfOthers = false;
+                break;
+              }
+            }
+            if (clearOfOthers) {
+              const clearOfAircraft = !this.aircraft.some(
+                (other) => Math.hypot(other.x - n.x, other.y - n.y) < 80
+              );
+              if (clearOfAircraft) {
+                foundVacated = id;
+                break;
+              }
             }
           }
-          if (clearOfOthers) {
-            const clearOfAircraft = !this.aircraft.some(
-              (other) => Math.hypot(other.x - n.x, other.y - n.y) < 80
-            );
-            if (clearOfAircraft) {
-              foundVacated = id;
-              break;
+
+          if (depth >= 12) continue;
+          const inVx = n.x - prevNode.x;
+          const inVy = n.y - prevNode.y;
+          for (const e of this.graph.adj[id]) {
+            if (e.kind === 'runway' || e.kind === 'stand') continue;
+            const nbId = e.from === id ? e.to : e.from;
+            if (seen.has(nbId)) continue;
+            const nb = this.graph.nodes[nbId];
+            if (nb.kind === 'runway' || nb.kind === 'stand') continue;
+            if (
+              enforceTurnLimit &&
+              turnAngleDeg(inVx, inVy, nb.x - n.x, nb.y - n.y) > 105
+            ) {
+              continue;
             }
+            const nbProj = projectPointToRunway(this.graph, end.runwayRef, nb.x, nb.y);
+            if (nbProj.signedPerpM < pArr.signedPerpM - 15) continue;
+            if (nbProj.absPerpM > 220) continue;
+            seen.add(nbId);
+            parent.set(nbId, id);
+            queue.push({ id: nbId, prevId: id, depth: depth + 1 });
           }
         }
 
-        if (depth >= 12) continue;
-        for (const e of this.graph.adj[id]) {
-          if (e.kind === 'runway' || e.kind === 'stand') continue;
-          const nbId = e.from === id ? e.to : e.from;
-          if (seen.has(nbId)) continue;
-          const nb = this.graph.nodes[nbId];
-          if (nb.kind === 'runway' || nb.kind === 'stand') continue;
-          const nbProj = projectPointToRunway(this.graph, end.runwayRef, nb.x, nb.y);
-          if (nbProj.signedPerpM < pArr.signedPerpM - 15) continue;
-          if (nbProj.absPerpM > 220) continue;
-          seen.add(nbId);
-          parent.set(nbId, id);
-          queue.push({ id: nbId, depth: depth + 1 });
+        if (foundVacated !== null) {
+          const vacateChain: number[] = [];
+          let cur: number | undefined = foundVacated;
+          while (cur !== undefined && cur !== exitNodeId) {
+            vacateChain.push(cur);
+            cur = parent.get(cur);
+          }
+          vacateChain.reverse();
+          const rwyPrefix = rwyNodes.slice(0, cand.rwyIdx + 1);
+          return {
+            fullPath: [...rwyPrefix, ...vacateChain],
+            exitNodeId,
+            vacatedNodeId: foundVacated,
+          };
         }
       }
+      return null;
+    };
 
-      if (foundVacated !== null) {
-        const vacateChain: number[] = [];
-        let cur: number | undefined = foundVacated;
-        while (cur !== undefined && cur !== exitNodeId) {
-          vacateChain.push(cur);
-          cur = parent.get(cur);
-        }
-        vacateChain.reverse();
-        const rwyPrefix = rwyNodes.slice(0, cand.rwyIdx + 1);
-        return {
-          fullPath: [...rwyPrefix, ...vacateChain],
-          exitNodeId,
-          vacatedNodeId: foundVacated,
-        };
-      }
-    }
-
-    return null;
+    return (
+      tryExitCandidates(candidates, true) ??
+      tryExitCandidates(candidates, false) ??
+      tryExitCandidates(endTurnpadFallbacks, false)
+    );
   }
 
   public spawnArrival(): boolean {
@@ -696,7 +786,14 @@ export class GroundSimulationEngine {
     }
 
     for (const stand of candidates) {
-      const path = findGroundPath(this.graph, ac.currentNodeId, stand.standNodeId);
+      const path = findGroundPath(
+        this.graph,
+        ac.currentNodeId,
+        stand.standNodeId,
+        ac.phase === 'WAIT_GATE'
+          ? { initialHeadingDeg: ac.headingDeg, allowSharpFirstTurn: false }
+          : {}
+      );
       if (!path || path.length < 2) continue;
 
       if (ac.assignedStandId && ac.assignedStandId !== stand.id) {
@@ -833,27 +930,78 @@ export class GroundSimulationEngine {
       thresholdEntries.length >= 2
         ? thresholdEntries
         : end.orderedRunwayNodeIds.slice(0, Math.min(5, end.orderedRunwayNodeIds.length));
-    let bestConnector: number[] | null = null;
-    let bestEntryNodeId = entryCandidates[0];
-    let bestDist = Infinity;
-
-    for (let i = 0; i < entryCandidates.length; i++) {
-      const rwyNodeId = entryCandidates[i];
-      const path = findGroundPath(this.graph, ac.currentNodeId, rwyNodeId);
-      if (!path || path.length < 1) continue;
-      let d = 0;
-      for (let k = 1; k < path.length; k++) {
-        const a = this.graph.nodes[path[k - 1]];
-        const b = this.graph.nodes[path[k]];
-        d += Math.hypot(b.x - a.x, b.y - a.y);
-      }
-      if (d < bestDist) {
-        bestDist = d;
-        bestConnector = path;
-        bestEntryNodeId = rwyNodeId;
-      }
+    const extendedEntries = end.orderedRunwayNodeIds.filter((nid) => {
+      const n = this.graph.nodes[nid];
+      const p = projectPointToRunway(this.graph, end.runwayRef, n.x, n.y);
+      const alongFromThreshM = end.fromStart ? p.alongM : end.lengthM - p.alongM;
+      return alongFromThreshM <= Math.min(500, end.lengthM * 0.2);
+    });
+    const tvx = end.farEnd[0] - end.threshold[0];
+    const tvy = end.farEnd[1] - end.threshold[1];
+    const otherRunwayRefs = new Set<string>();
+    for (const rRef of this.allRunwayRefs) {
+      if (rRef !== end.runwayRef) otherRunwayRefs.add(rRef);
     }
-    if (!bestConnector) return false;
+
+    const computeConnectorEntryDeg = (path: number[]): number => {
+      if (path.length < 2) return 0;
+      const last = this.graph.nodes[path[path.length - 1]];
+      let backIdx = path.length - 2;
+      while (backIdx > 0) {
+        const p = this.graph.nodes[path[backIdx]];
+        if (Math.hypot(last.x - p.x, last.y - p.y) >= 15) break;
+        backIdx--;
+      }
+      const prev = this.graph.nodes[path[backIdx]];
+      return turnAngleDeg(last.x - prev.x, last.y - prev.y, tvx, tvy);
+    };
+
+    const pickBestEntry = (
+      pool: number[],
+      avoidOthers: boolean,
+      strictAngle: boolean
+    ) => {
+      let bestConn: number[] | null = null;
+      let bestNodeId = pool[0];
+      let bestScore = Infinity;
+
+      for (let i = 0; i < pool.length; i++) {
+        const rwyNodeId = pool[i];
+        const path = findGroundPath(
+          this.graph,
+          ac.currentNodeId,
+          rwyNodeId,
+          avoidOthers ? { avoidRunwayRefs: otherRunwayRefs } : {}
+        );
+        if (!path || path.length < 1) continue;
+        let d = 0;
+        for (let k = 1; k < path.length; k++) {
+          const a = this.graph.nodes[path[k - 1]];
+          const b = this.graph.nodes[path[k]];
+          d += Math.hypot(b.x - a.x, b.y - a.y);
+        }
+        const entryDeg = computeConnectorEntryDeg(path);
+        if (strictAngle && entryDeg > 120) continue;
+        const score = d + (entryDeg > 60 ? (entryDeg - 60) * 1.2 : 0);
+        if (score < bestScore) {
+          bestScore = score;
+          bestConn = path;
+          bestNodeId = rwyNodeId;
+        }
+      }
+      return bestConn ? { bestConn, bestNodeId } : null;
+    };
+
+    const chosen =
+      pickBestEntry(entryCandidates, true, true) ??
+      pickBestEntry(entryCandidates, false, true) ??
+      (extendedEntries.length > 0 ? pickBestEntry(extendedEntries, true, true) : null) ??
+      (extendedEntries.length > 0 ? pickBestEntry(extendedEntries, false, true) : null) ??
+      pickBestEntry(entryCandidates, true, false) ??
+      pickBestEntry(entryCandidates, false, false);
+    if (!chosen) return false;
+    const bestConnector = chosen.bestConn;
+    const bestEntryNodeId = chosen.bestNodeId;
 
     const fullEntryIdx = end.orderedRunwayNodeIds.indexOf(bestEntryNodeId);
     const remainingRunway =

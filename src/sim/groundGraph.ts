@@ -92,10 +92,28 @@ interface RawEdge {
 export interface PathOptions {
   avoidRunwayRefs?: Set<string>;
   forbidIntermediateStands?: boolean;
+  /** Heading in degrees (0 = North, 90 = East) for constraining the first turn out of startNodeId */
+  initialHeadingDeg?: number;
+  /** Allow sharp initial turns (default true; set false for arriving aircraft continuing forward) */
+  allowSharpFirstTurn?: boolean;
+  /** Maximum permitted turn angle in degrees during strict routing pass (default 115) */
+  maxTurnDeg?: number;
 }
 
 export function headingFromVector(dx: number, dy: number): number {
   return ((Math.atan2(dx, dy) * 180) / Math.PI + 360) % 360;
+}
+
+/**
+ * Angle between vectors (ax, ay) and (bx, by) in degrees [0, 180].
+ * Returns 0 if either vector has negligible length.
+ */
+export function turnAngleDeg(ax: number, ay: number, bx: number, by: number): number {
+  const la = Math.hypot(ax, ay);
+  const lb = Math.hypot(bx, by);
+  if (la < 1e-6 || lb < 1e-6) return 0;
+  const dot = Math.max(-1, Math.min(1, (ax * bx + ay * by) / (la * lb)));
+  return (Math.acos(dot) * 180) / Math.PI;
 }
 
 export function projectPointToRunway(
@@ -757,11 +775,46 @@ export function buildGroundGraph(airport: AirportData, config?: AirportConfig): 
         );
       }
 
+      // Compute entry alignment score from hold short toward this runway relative to takeoff direction
+      const tvx = farEnd[0] - threshold[0];
+      const tvy = farEnd[1] - threshold[1];
+      const computeEntryDeg = (holdId: number): number => {
+        const seen = new Set<number>([holdId]);
+        const queue: Array<{ id: number; prev: number; depth: number }> = [
+          { id: holdId, prev: -1, depth: 0 },
+        ];
+        let bestDeg = 180;
+        while (queue.length > 0) {
+          const { id, prev, depth } = queue.shift()!;
+          const curNode = nodes[id];
+          for (const e of adj[id]) {
+            const nbId = e.from === id ? e.to : e.from;
+            if (nbId === prev) continue;
+            const nb = nodes[nbId];
+            if (nb.kind === 'runway' && nb.runwayRef === r.ref) {
+              const deg = turnAngleDeg(nb.x - curNode.x, nb.y - curNode.y, tvx, tvy);
+              if (deg < bestDeg) bestDeg = deg;
+              continue;
+            }
+            if (depth >= 5 || seen.has(nbId) || nb.kind === 'runway' || nb.kind === 'stand') {
+              continue;
+            }
+            seen.add(nbId);
+            queue.push({ id: nbId, prev: id, depth: depth + 1 });
+          }
+        }
+        return bestDeg;
+      };
+
       const depHolds = selectedDepHolds
+        .map((h) => ({ ...h, entryDeg: computeEntryDeg(h.id) }))
         .sort((a, b) => {
           const aTerm = a.signedPerpM > 0 ? 0 : 1;
           const bTerm = b.signedPerpM > 0 ? 0 : 1;
           if (aTerm !== bTerm) return aTerm - bTerm;
+          const aOk = a.entryDeg <= 120 ? 0 : 1;
+          const bOk = b.entryDeg <= 120 ? 0 : 1;
+          if (aOk !== bOk) return aOk - bOk;
           return Math.abs(a.alongFromThreshM) - Math.abs(b.alongFromThreshM);
         })
         .map((h) => h.id);
@@ -935,8 +988,10 @@ export function buildGroundGraph(airport: AirportData, config?: AirportConfig): 
 }
 
 /**
- * A* shortest path on the ground routing graph.
- * Penalizes runway centerlines heavily so aircraft route along taxiways and cross runways perpendicularly.
+ * Turn-aware directed-edge A* shortest path on the ground routing graph.
+ * Tracks incoming edge direction (dirId = edge.id * 2 + (forward ? 0 : 1)) to prevent
+ * unrealistic acute switchbacks (> maxTurnDeg, default 115°) and prefer smooth Y-fillet curves.
+ * Falls back automatically with heavy penalties if strict turn constraints find no path.
  */
 export function findGroundPath(
   graph: GroundGraph,
@@ -945,44 +1000,52 @@ export function findGroundPath(
   options: PathOptions = {}
 ): number[] | null {
   if (startNodeId === goalNodeId) return [startNodeId];
-  const { avoidRunwayRefs, forbidIntermediateStands = true } = options;
+  const {
+    avoidRunwayRefs,
+    forbidIntermediateStands = true,
+    initialHeadingDeg,
+    allowSharpFirstTurn = true,
+    maxTurnDeg = 115,
+  } = options;
 
   const n = graph.nodes.length;
+  const eCount = graph.edges.length;
   if (startNodeId < 0 || startNodeId >= n || goalNodeId < 0 || goalNodeId >= n) return null;
 
   const goal = graph.nodes[goalNodeId];
-  const gScore = new Float64Array(n).fill(Infinity);
-  const cameFrom = new Int32Array(n).fill(-1);
-  const closed = new Uint8Array(n);
+  const numStates = eCount * 2;
+  const sharpAngleThreshold = Math.max(61, maxTurnDeg);
+  const softTurnSpan = sharpAngleThreshold - 60;
 
-  gScore[startNodeId] = 0;
-  const open = new MinHeap();
-  open.push(
-    startNodeId,
-    Math.hypot(goal.x - graph.nodes[startNodeId].x, goal.y - graph.nodes[startNodeId].y)
-  );
+  const initRad =
+    initialHeadingDeg !== undefined ? (initialHeadingDeg * Math.PI) / 180 : undefined;
+  const initVx = initRad !== undefined ? Math.sin(initRad) : 0;
+  const initVy = initRad !== undefined ? Math.cos(initRad) : 0;
 
-  while (open.size > 0) {
-    const current = open.pop();
-    if (closed[current]) continue;
-    if (current === goalNodeId) {
-      const path: number[] = [];
-      let cur = current;
-      while (cur !== -1) {
-        path.push(cur);
-        cur = cameFrom[cur];
-      }
-      path.reverse();
-      return path;
+  const edgeWeight = (e: GraphEdge): number => {
+    let w = e.length;
+    if (e.kind === 'taxilane') {
+      w *= 1.35;
+    } else if (e.kind === 'stand') {
+      w *= 2.5;
+    } else if (e.kind === 'runway') {
+      w *= e.runwayRef && avoidRunwayRefs?.has(e.runwayRef) ? 250.0 : 20.0;
     }
-    closed[current] = 1;
+    return w;
+  };
 
-    const edges = graph.adj[current];
-    for (let i = 0; i < edges.length; i++) {
-      const e = edges[i];
-      const next = e.from === current ? e.to : e.from;
-      if (closed[next]) continue;
+  const runSearch = (strict: boolean): number[] | null => {
+    const gScore = new Float64Array(numStates).fill(Infinity);
+    const cameFrom = new Int32Array(numStates).fill(-1);
+    const closed = new Uint8Array(numStates);
+    const open = new MinHeap();
 
+    // Seed outgoing directed edges from startNodeId
+    const startEdges = graph.adj[startNodeId];
+    for (let i = 0; i < startEdges.length; i++) {
+      const e = startEdges[i];
+      const forward = e.from === startNodeId;
+      const next = forward ? e.to : e.from;
       const nextNode = graph.nodes[next];
       if (
         forbidIntermediateStands &&
@@ -993,26 +1056,116 @@ export function findGroundPath(
         continue;
       }
 
-      let weight = e.length;
-      if (e.kind === 'taxilane') {
-        weight *= 1.35;
-      } else if (e.kind === 'stand') {
-        weight *= 2.5;
-      } else if (e.kind === 'runway') {
-        weight *= e.runwayRef && avoidRunwayRefs?.has(e.runwayRef) ? 250.0 : 20.0;
+      let cost = edgeWeight(e);
+      if (initRad !== undefined && !allowSharpFirstTurn) {
+        const sNode = graph.nodes[startNodeId];
+        const deg = turnAngleDeg(initVx, initVy, nextNode.x - sNode.x, nextNode.y - sNode.y);
+        if (deg > maxTurnDeg) {
+          if (strict) continue;
+          cost += 800;
+        } else if (deg > 60) {
+          cost += ((deg - 60) / softTurnSpan) * 45;
+        }
       }
 
-      const tentativeG = gScore[current] + weight;
-      if (tentativeG < gScore[next]) {
-        cameFrom[next] = current;
-        gScore[next] = tentativeG;
+      const dirId = e.id * 2 + (forward ? 0 : 1);
+      if (cost < gScore[dirId]) {
+        gScore[dirId] = cost;
         const h = Math.hypot(goal.x - nextNode.x, goal.y - nextNode.y);
-        open.push(next, tentativeG + h);
+        open.push(dirId, cost + h);
       }
     }
-  }
 
-  return null;
+    while (open.size > 0) {
+      const curDir = open.pop();
+      if (closed[curDir]) continue;
+      closed[curDir] = 1;
+
+      const curEdge = graph.edges[curDir >> 1];
+      const curForward = (curDir & 1) === 0;
+      const prevNodeId = curForward ? curEdge.from : curEdge.to;
+      const current = curForward ? curEdge.to : curEdge.from;
+
+      if (current === goalNodeId) {
+        const path: number[] = [goalNodeId];
+        let st = curDir;
+        while (st !== -1) {
+          const ed = graph.edges[st >> 1];
+          const fromNode = (st & 1) === 0 ? ed.from : ed.to;
+          path.push(fromNode);
+          st = cameFrom[st];
+        }
+        path.reverse();
+        return path;
+      }
+
+      const curNode = graph.nodes[current];
+      const curIsStand = curNode.kind === 'stand';
+      const prevIsStand = graph.nodes[prevNodeId].kind === 'stand';
+
+      // Walk back up to 2 hops if incoming edge is a micro-segment (< 6m) to reduce vertex noise
+      let backNodeId = prevNodeId;
+      let inDx = curNode.x - graph.nodes[backNodeId].x;
+      let inDy = curNode.y - graph.nodes[backNodeId].y;
+      if (Math.hypot(inDx, inDy) < 6) {
+        let backState = cameFrom[curDir];
+        let hops = 0;
+        while (backState !== -1 && hops < 2) {
+          const bed = graph.edges[backState >> 1];
+          backNodeId = (backState & 1) === 0 ? bed.from : bed.to;
+          inDx = curNode.x - graph.nodes[backNodeId].x;
+          inDy = curNode.y - graph.nodes[backNodeId].y;
+          if (Math.hypot(inDx, inDy) >= 6) break;
+          backState = cameFrom[backState];
+          hops++;
+        }
+      }
+
+      const outEdges = graph.adj[current];
+      const curG = gScore[curDir];
+      for (let i = 0; i < outEdges.length; i++) {
+        const e = outEdges[i];
+        const forward = e.from === current;
+        const next = forward ? e.to : e.from;
+        const nextDir = e.id * 2 + (forward ? 0 : 1);
+        if (closed[nextDir]) continue;
+
+        const nextNode = graph.nodes[next];
+        if (
+          forbidIntermediateStands &&
+          nextNode.kind === 'stand' &&
+          next !== goalNodeId &&
+          next !== startNodeId
+        ) {
+          continue;
+        }
+
+        let turnPenalty = 0;
+        const exemptStandTurn = curIsStand || prevIsStand || nextNode.kind === 'stand';
+        if (!exemptStandTurn) {
+          const deg = turnAngleDeg(inDx, inDy, nextNode.x - curNode.x, nextNode.y - curNode.y);
+          if (deg > maxTurnDeg) {
+            if (strict) continue;
+            turnPenalty = 800;
+          } else if (deg > 60) {
+            turnPenalty = ((deg - 60) / softTurnSpan) * 45;
+          }
+        }
+
+        const tentativeG = curG + edgeWeight(e) + turnPenalty;
+        if (tentativeG < gScore[nextDir]) {
+          cameFrom[nextDir] = curDir;
+          gScore[nextDir] = tentativeG;
+          const h = Math.hypot(goal.x - nextNode.x, goal.y - nextNode.y);
+          open.push(nextDir, tentativeG + h);
+        }
+      }
+    }
+
+    return null;
+  };
+
+  return runSearch(true) ?? runSearch(false);
 }
 
 /**
