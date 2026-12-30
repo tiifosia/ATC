@@ -1,16 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GroundControlPanel } from './components/GroundControlPanel';
 import { RadarCanvas } from './components/RadarCanvas';
+import {
+  AIRPORTS,
+  getActiveFlowRunways,
+  getAirportConfig,
+  type AirportConfig,
+  type AirportRegion,
+} from './config/airports';
 import { GroundSimulationEngine } from './sim/groundEngine';
 import { buildGroundGraph, computeSectorBounds } from './sim/groundGraph';
 import type { AirportData, AppMode, LayerVisibility, RadarReadout } from './types/airport';
-import {
-  getSectorRunways,
-  type ControlSector,
-  type FlowDirection,
-  type GroundSnapshot,
-  type SimSpeed,
-  type TrafficDifficulty,
+import type {
+  ControlSector,
+  FlowDirection,
+  GroundGraph,
+  GroundSnapshot,
+  SimSpeed,
+  TrafficDifficulty,
 } from './types/ground';
 
 const INITIAL_LAYERS: LayerVisibility = {
@@ -69,8 +76,13 @@ function formatCompactMeters(v: number | null): string {
 }
 
 export function App() {
+  const [selectedIcao, setSelectedIcao] = useState<string>('RKSI');
+  const [airportMenuOpen, setAirportMenuOpen] = useState(false);
   const [airport, setAirport] = useState<AirportData | null>(null);
+  const [groundGraph, setGroundGraph] = useState<GroundGraph | null>(null);
+  const [loadingIcao, setLoadingIcao] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
   const [mode, setMode] = useState<AppMode>('VIEWER');
   const [layers, setLayers] = useState<LayerVisibility>(INITIAL_LAYERS);
   const [layersOpen, setLayersOpen] = useState(false);
@@ -78,8 +90,12 @@ export function App() {
   const [focusTarget, setFocusTarget] = useState<{ x: number; y: number; seq: number } | null>(
     null
   );
+
   const focusSeqRef = useRef(1);
   const layersWrapRef = useRef<HTMLDivElement | null>(null);
+  const airportWrapRef = useRef<HTMLDivElement | null>(null);
+  const airportCacheRef = useRef<Map<string, AirportData>>(new Map());
+  const graphCacheRef = useRef<Map<string, GroundGraph>>(new Map());
 
   const [readout, setReadout] = useState<RadarReadout>({
     zoomFactor: 1,
@@ -92,16 +108,42 @@ export function App() {
   const [groundSnapshot, setGroundSnapshot] = useState<GroundSnapshot | null>(null);
   const engineRef = useRef<GroundSimulationEngine | null>(null);
 
-  // Close Layers popover on outside click or Escape
+  const airportConfig: AirportConfig = useMemo(
+    () => getAirportConfig(selectedIcao),
+    [selectedIcao]
+  );
+
+  const airportsByRegion = useMemo(() => {
+    const groups = new Map<AirportRegion, AirportConfig[]>();
+    for (const a of AIRPORTS) {
+      const list = groups.get(a.region);
+      if (list) list.push(a);
+      else groups.set(a.region, [a]);
+    }
+    return Array.from(groups.entries());
+  }, []);
+
+  // Close popovers on outside click or Escape
   useEffect(() => {
-    if (!layersOpen) return;
+    if (!layersOpen && !airportMenuOpen) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (layersWrapRef.current && !layersWrapRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (layersOpen && layersWrapRef.current && !layersWrapRef.current.contains(target)) {
         setLayersOpen(false);
+      }
+      if (
+        airportMenuOpen &&
+        airportWrapRef.current &&
+        !airportWrapRef.current.contains(target)
+      ) {
+        setAirportMenuOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setLayersOpen(false);
+      if (e.key === 'Escape') {
+        setLayersOpen(false);
+        setAirportMenuOpen(false);
+      }
     };
     window.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
@@ -109,39 +151,63 @@ export function App() {
       window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [layersOpen]);
+  }, [layersOpen, airportMenuOpen]);
 
+  // Lazy-load airport JSON + cache data & built GroundGraph per ICAO
   useEffect(() => {
     let active = true;
-    const dataUrl = `${import.meta.env.BASE_URL}data/rksi.json`;
+    const cfg = getAirportConfig(selectedIcao);
+
+    const activateAirport = (data: AirportData) => {
+      let graph = graphCacheRef.current.get(cfg.icao);
+      if (!graph) {
+        graph = buildGroundGraph(data, cfg);
+        graphCacheRef.current.set(cfg.icao, graph);
+      }
+      setAirport(data);
+      setGroundGraph(graph);
+      setError(null);
+      setLoadingIcao(null);
+    };
+
+    const cached = airportCacheRef.current.get(cfg.icao);
+    if (cached) {
+      activateAirport(cached);
+      return () => {
+        active = false;
+      };
+    }
+
+    setLoadingIcao(cfg.icao);
+    setError(null);
+    const dataUrl = `${import.meta.env.BASE_URL}${cfg.dataFile}`;
 
     fetch(dataUrl)
       .then((res) => {
-        if (!res.ok) throw new Error(`Failed to load RKSI data (HTTP ${res.status})`);
+        if (!res.ok) throw new Error(`Failed to load ${cfg.icao} data (HTTP ${res.status})`);
         return res.json() as Promise<AirportData>;
       })
       .then((data) => {
-        if (active) setAirport(data);
+        if (!active) return;
+        airportCacheRef.current.set(cfg.icao, data);
+        activateAirport(data);
       })
       .catch((err: unknown) => {
-        if (active) {
-          setError(err instanceof Error ? err.message : 'Unknown error loading RKSI data');
-        }
+        if (!active) return;
+        setLoadingIcao(null);
+        setError(err instanceof Error ? err.message : `Unknown error loading ${cfg.icao}`);
       });
 
     return () => {
       active = false;
     };
-  }, []);
+  }, [selectedIcao]);
 
-  const groundGraph = useMemo(() => {
-    if (!airport) return null;
-    return buildGroundGraph(airport);
-  }, [airport]);
-
+  // Rebuild simulation engine when airport or graph changes
   useEffect(() => {
-    if (!groundGraph) return;
-    const engine = new GroundSimulationEngine(groundGraph, 'SOUTH', 'EAST', 'NORMAL');
+    if (!groundGraph || !airport) return;
+    const cfg = getAirportConfig(airport.meta.icao);
+    const engine = new GroundSimulationEngine(groundGraph, cfg, 'NORMAL');
     engineRef.current = engine;
     const sync = () => setGroundSnapshot(engine.getSnapshot());
     sync();
@@ -150,11 +216,17 @@ export function App() {
       unsub();
       engineRef.current = null;
     };
-  }, [groundGraph]);
+  }, [groundGraph, airport]);
 
   const handleGroundTick = useCallback(() => {
     const engine = engineRef.current;
     if (engine) setGroundSnapshot(engine.getSnapshot());
+  }, []);
+
+  const handleSelectAirport = useCallback((icao: string) => {
+    setAirportMenuOpen(false);
+    setFocusTarget(null);
+    setSelectedIcao(icao);
   }, []);
 
   const toggleLayer = useCallback((key: keyof LayerVisibility) => {
@@ -242,25 +314,85 @@ export function App() {
     [readout.pixelsPerMeter]
   );
 
-  const activeSector: ControlSector = groundSnapshot?.sector ?? 'EAST';
-  const activeFlow: FlowDirection = groundSnapshot?.flow ?? 'SOUTH';
-  const flowCfg = getSectorRunways(activeFlow, activeSector);
+  const isSnapshotCurrent = groundSnapshot?.icao === airportConfig.icao;
+  const activeSector: ControlSector =
+    airportConfig.supportsSector && isSnapshotCurrent
+      ? groundSnapshot.sector
+      : airportConfig.defaultSector;
+  const activeFlowId = isSnapshotCurrent
+    ? groundSnapshot.flowId
+    : airportConfig.flows[0].id;
+  const flowCfg = getActiveFlowRunways(airportConfig, activeFlowId, activeSector);
+
+  const isMixedMode =
+    flowCfg.arrivalRunways.length === 1 &&
+    flowCfg.departureRunways.length === 1 &&
+    flowCfg.arrivalRunways[0] === flowCfg.departureRunways[0];
+  const flowReadout = isMixedMode
+    ? `MIX ${flowCfg.arrivalRunways[0]}`
+    : `${flowCfg.arrivalRunways.join('/')}·${flowCfg.departureRunways.join('/')}`;
 
   const sectorBounds = useMemo(() => {
-    if (mode !== 'GROUND' || !groundGraph || !airport) return null;
+    if (
+      mode !== 'GROUND' ||
+      !airportConfig.supportsSector ||
+      !groundGraph ||
+      !airport ||
+      airport.meta.icao !== airportConfig.icao
+    ) {
+      return null;
+    }
     return computeSectorBounds(groundGraph, airport.meta.boundsMeters, activeSector);
-  }, [mode, groundGraph, airport, activeSector]);
+  }, [mode, airportConfig, groundGraph, airport, activeSector]);
 
   return (
     <div className="app-shell">
       {/* Single-Row Docked Workstation Top Header */}
       <header className="topbar" aria-label="ATC Workstation Header">
-        {/* Left: Airport Badge & Mode Toggle */}
+        {/* Left: Airport Selector Dropdown & Mode Toggle */}
         <div className="tb-section tb-left">
-          <span className="tb-airport">
-            <span className="tb-led" aria-hidden="true" />
-            RKSI
-          </span>
+          <div ref={airportWrapRef} className="tb-airport-wrap">
+            <button
+              type="button"
+              className={`tb-airport-btn ${airportMenuOpen ? 'is-open' : ''}`}
+              aria-haspopup="menu"
+              aria-expanded={airportMenuOpen}
+              onClick={() => setAirportMenuOpen((o) => !o)}
+            >
+              <span className="tb-led" aria-hidden="true" />
+              <span>{airportConfig.icao}</span>
+              <span className="tb-caret" aria-hidden="true">▾</span>
+            </button>
+
+            {airportMenuOpen && (
+              <div className="airport-popover" role="menu" aria-label="Select Airport">
+                {airportsByRegion.map(([region, list]) => (
+                  <div key={region} className="ap-group">
+                    <div className="ap-region">{region}</div>
+                    {list.map((a) => {
+                      const active = a.icao === selectedIcao;
+                      return (
+                        <button
+                          key={a.icao}
+                          type="button"
+                          role="menuitem"
+                          className={`ap-item ${active ? 'is-active' : ''}`}
+                          onClick={() => handleSelectAirport(a.icao)}
+                        >
+                          <span className="ap-icao">{a.icao}</span>
+                          <span className="ap-name">{a.localName}</span>
+                          <span className={`ap-badge ${a.badgeText === 'MIXED' ? 'is-mixed' : ''}`}>
+                            {a.badgeText}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           <div className="tb-seg" role="tablist" aria-label="Mode">
             <button
               type="button"
@@ -283,22 +415,26 @@ export function App() {
           </div>
         </div>
 
-        {/* Center: Ground Sector, Difficulty, Flow, Auto Gate */}
-        {mode === 'GROUND' && groundSnapshot && (
+        {/* Center: Ground Sector (RKSI only), Difficulty, Flow, Auto Gate */}
+        {mode === 'GROUND' && groundSnapshot && isSnapshotCurrent && (
           <div className="tb-section tb-center">
-            <div className="tb-seg" aria-label="Sector">
-              {SECTOR_OPTIONS.map((sec) => (
-                <button
-                  key={sec}
-                  type="button"
-                  className={`tb-btn ${groundSnapshot.sector === sec ? 'is-cyan' : ''}`}
-                  onClick={() => handleSetSector(sec)}
-                >
-                  {sec}
-                </button>
-              ))}
-            </div>
-            <span className="tb-sep" aria-hidden="true" />
+            {airportConfig.supportsSector && (
+              <>
+                <div className="tb-seg" aria-label="Sector">
+                  {SECTOR_OPTIONS.map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      className={`tb-btn ${groundSnapshot.sector === sec ? 'is-cyan' : ''}`}
+                      onClick={() => handleSetSector(sec)}
+                    >
+                      {sec}
+                    </button>
+                  ))}
+                </div>
+                <span className="tb-sep" aria-hidden="true" />
+              </>
+            )}
             <div className="tb-seg" aria-label="Difficulty">
               {DIFFICULTY_OPTIONS.map((d) => (
                 <button
@@ -313,24 +449,18 @@ export function App() {
             </div>
             <span className="tb-sep" aria-hidden="true" />
             <div className="tb-seg" aria-label="Flow Direction">
-              <button
-                type="button"
-                className={`tb-btn ${groundSnapshot.flow === 'SOUTH' ? 'is-green' : ''}`}
-                onClick={() => handleSetFlow('SOUTH')}
-              >
-                SOUTH
-              </button>
-              <button
-                type="button"
-                className={`tb-btn ${groundSnapshot.flow === 'NORTH' ? 'is-green' : ''}`}
-                onClick={() => handleSetFlow('NORTH')}
-              >
-                NORTH
-              </button>
+              {airportConfig.flows.map((fl) => (
+                <button
+                  key={fl.id}
+                  type="button"
+                  className={`tb-btn ${groundSnapshot.flowId === fl.id ? 'is-green' : ''}`}
+                  onClick={() => handleSetFlow(fl.id)}
+                >
+                  {fl.label}
+                </button>
+              ))}
             </div>
-            <span className="tb-flow-rwy hide-compact">
-              {flowCfg.arrivalRunways.join('/')}·{flowCfg.departureRunways.join('/')}
-            </span>
+            <span className="tb-flow-rwy hide-compact">{flowReadout}</span>
             <span className="tb-sep" aria-hidden="true" />
             <button
               type="button"
@@ -346,7 +476,7 @@ export function App() {
         )}
 
         {/* Right: Speed Controls & Stats */}
-        {mode === 'GROUND' && groundSnapshot ? (
+        {mode === 'GROUND' && groundSnapshot && isSnapshotCurrent ? (
           <div className="tb-section tb-right">
             <div className="tb-seg" aria-label="Simulation Speed">
               {SPEED_OPTIONS.map((opt) => (
@@ -399,8 +529,8 @@ export function App() {
         ) : (
           <div className="tb-section tb-right">
             <span className="tb-viewer-meta">
-              INCHEON INT&apos;L · RWY {airport?.meta.counts.runways ?? 4} · TWY{' '}
-              {airport?.meta.counts.taxiways ?? 0}
+              {airportConfig.localName} · {airportConfig.name.toUpperCase()} · RWY{' '}
+              {airport?.meta.counts.runways ?? '-'} · TWY {airport?.meta.counts.taxiways ?? '-'}
             </span>
           </div>
         )}
@@ -419,7 +549,7 @@ export function App() {
               sector={activeSector}
               sectorBounds={sectorBounds}
               groundGraph={groundGraph}
-              groundEngine={engineRef.current}
+              groundEngine={isSnapshotCurrent ? engineRef.current : null}
               onGroundSnapshotTick={handleGroundTick}
               onSelectAircraft={handleSelectAircraft}
               onAssignGate={handleAssignGateToSelected}
@@ -427,9 +557,11 @@ export function App() {
             />
           )}
 
-          {!airport && !error && (
+          {((!airport && !error) || loadingIcao !== null) && (
             <div className="status-overlay">
-              <div className="status-card">LOADING RKSI VECTOR DATA...</div>
+              <div className="status-card">
+                LOADING {loadingIcao ?? airportConfig.icao} VECTOR DATA...
+              </div>
             </div>
           )}
 
@@ -439,7 +571,7 @@ export function App() {
             </div>
           )}
 
-          {/* Minimal Top-Right Canvas Utilities */}
+          {/* Minimal Top-Right Canvas Utilities ([Layers ▾] + [Reset]) */}
           <div className="canvas-tools">
             <div ref={layersWrapRef} className="layers-wrap">
               <button
@@ -491,8 +623,9 @@ export function App() {
         </div>
 
         {/* Docked Right Ground Control Sidebar */}
-        {mode === 'GROUND' && groundSnapshot && (
+        {mode === 'GROUND' && groundSnapshot && isSnapshotCurrent && (
           <GroundControlPanel
+            airportConfig={airportConfig}
             snapshot={groundSnapshot}
             onSelectAircraft={handleStripSelect}
             onAutoGate={handleAutoGate}

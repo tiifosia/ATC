@@ -1,3 +1,4 @@
+import type { AirportConfig, StandAreaFilter } from '../config/airports';
 import type { AirportData, Point2D, WorldBounds } from '../types/airport';
 import {
   getSectorRunways,
@@ -18,7 +19,37 @@ const HOLD_SHORT_TARGET_M = 60;
 const HOLD_SHORT_STRADDLE_M = 52;
 const HOLD_SHORT_MAX_M = 75;
 const STAND_SNAP_MAX_M = 80;
-const STAND_RUNWAY_CLEAR_M = 80;
+const STAND_RUNWAY_CLEAR_M = 65;
+
+function matchesStandFilter(x: number, y: number, filter?: StandAreaFilter): boolean {
+  if (!filter) return true;
+  if (filter.minX !== undefined && x < filter.minX) return false;
+  if (filter.maxX !== undefined && x > filter.maxX) return false;
+  if (filter.minY !== undefined && y < filter.minY) return false;
+  if (filter.maxY !== undefined && y > filter.maxY) return false;
+  return true;
+}
+
+function resolveTerminalCenter(airport: AirportData, config?: AirportConfig): Point2D {
+  if (config?.terminalFocus) return config.terminalFocus;
+  const terms = airport.terminals.filter((t) =>
+    matchesStandFilter(t.centroid[0], t.centroid[1], config?.standFilter)
+  );
+  if (terms.length > 0) {
+    const sx = terms.reduce((s, t) => s + t.centroid[0], 0);
+    const sy = terms.reduce((s, t) => s + t.centroid[1], 0);
+    return [sx / terms.length, sy / terms.length];
+  }
+  const parks = airport.parkings.filter((p) =>
+    matchesStandFilter(p.x, p.y, config?.standFilter)
+  );
+  if (parks.length > 0) {
+    const sx = parks.reduce((s, p) => s + p.x, 0);
+    const sy = parks.reduce((s, p) => s + p.y, 0);
+    return [sx / parks.length, sy / parks.length];
+  }
+  return [0, 0];
+}
 
 type RawEdgeKind = 'taxiway' | 'taxilane' | 'runway';
 
@@ -158,7 +189,7 @@ class MinHeap {
   }
 }
 
-export function buildGroundGraph(airport: AirportData): GroundGraph {
+export function buildGroundGraph(airport: AirportData, config?: AirportConfig): GroundGraph {
   // 1. Collect raw segments from runways, taxiways, and taxilanes
   const segs: RawSegment[] = [];
   for (const r of airport.runways) {
@@ -434,7 +465,8 @@ export function buildGroundGraph(airport: AirportData): GroundGraph {
     addEdge(u, v, re.kind, re.ref, re.runwayRef);
   }
 
-  // 5. Runway centerline geometry (normal oriented toward terminal center (0, 0))
+  // 5. Runway centerline geometry (normal oriented toward airport terminal center)
+  const [termX, termY] = resolveTerminalCenter(airport, config);
   const runwayLines = new Map<string, RunwayLineInfo>();
   for (const r of airport.runways) {
     if (r.points.length < 2) continue;
@@ -450,7 +482,7 @@ export function buildGroundGraph(airport: AirportData): GroundGraph {
     let ny = ux;
     const midX = (p0[0] + p1[0]) * 0.5;
     const midY = (p0[1] + p1[1]) * 0.5;
-    if (-midX * nx + -midY * ny < 0) {
+    if ((termX - midX) * nx + (termY - midY) * ny < 0) {
       nx = -nx;
       ny = -ny;
     }
@@ -468,23 +500,26 @@ export function buildGroundGraph(airport: AirportData): GroundGraph {
   };
 
   // Helper: bounded BFS checking if a non-runway node actually connects to runway `ref`
+  // (curved OSM turnouts often use 6-14 short vertices between 0m and 60m, so allow generous hop depth)
   const connectsToRunway = (startNodeId: number, ref: string): boolean => {
     const seen = new Set<number>([startNodeId]);
-    const queue: Array<{ id: number; depth: number }> = [{ id: startNodeId, depth: 0 }];
+    const queue: Array<{ id: number; depth: number; dist: number }> = [
+      { id: startNodeId, depth: 0, dist: 0 },
+    ];
     while (queue.length > 0) {
-      const { id, depth } = queue.shift()!;
+      const { id, depth, dist } = queue.shift()!;
       const n = nodes[id];
       if (n.kind === 'runway' && n.runwayRef === ref) return true;
-      if (depth >= 5) continue;
+      if (depth >= 18 || dist > 160) continue;
       for (const e of adj[id]) {
         const nbId = e.from === id ? e.to : e.from;
         if (seen.has(nbId)) continue;
         const nb = nodes[nbId];
         if (nb.kind === 'runway' && nb.runwayRef === ref) return true;
         if (nb.kind === 'runway') continue;
-        if (proj(ref, nb.x, nb.y).absPerpM < 55) {
+        if (proj(ref, nb.x, nb.y).absPerpM < 62) {
           seen.add(nbId);
-          queue.push({ id: nbId, depth: depth + 1 });
+          queue.push({ id: nbId, depth: depth + 1, dist: dist + e.length });
         }
       }
     }
@@ -679,12 +714,31 @@ export function buildGroundGraph(airport: AirportData): GroundGraph {
   }
 
   // 8. Stand / Gate snapping to non-runway, non-hold-short LCC nodes
+  // Only enforce clearance against active runways in config.flows (so inactive crosswind runways like RKPC 13/31 don't drop gates)
+  const activeRunwayDesigs = new Set<string>();
+  if (config) {
+    for (const f of config.flows) {
+      f.arrivalRunways.forEach((d) => activeRunwayDesigs.add(d));
+      f.departureRunways.forEach((d) => activeRunwayDesigs.add(d));
+    }
+  }
+  const clearanceRunwayRefs = new Set<string>();
+  if (activeRunwayDesigs.size > 0) {
+    for (const d of activeRunwayDesigs) {
+      const end = runwayEnds.get(d);
+      if (end) clearanceRunwayRefs.add(end.runwayRef);
+    }
+  }
+  const checkedRunwayRefs =
+    clearanceRunwayRefs.size > 0
+      ? Array.from(clearanceRunwayRefs)
+      : Array.from(runwayLines.keys());
+
   const candidateNodes: GraphNode[] = [];
-  const allRunwayRefs = Array.from(runwayLines.keys());
   for (const n of nodes) {
     if (n.kind === 'runway' || n.kind === 'stand' || n.holdShortRunway) continue;
     let clear = true;
-    for (const rRef of allRunwayRefs) {
+    for (const rRef of checkedRunwayRefs) {
       const p = proj(rRef, n.x, n.y);
       if (p.alongFrac >= -0.04 && p.alongFrac <= 1.04 && p.absPerpM < STAND_RUNWAY_CLEAR_M) {
         clear = false;
@@ -712,22 +766,22 @@ export function buildGroundGraph(airport: AirportData): GroundGraph {
     ...airport.parkings.filter((p) => p.kind === 'gate' && p.ref),
   ];
 
-  for (const spot of sortedParkings) {
-    const ref = spot.ref!.trim();
-    if (!ref) continue;
-    const dedupDist = spot.kind === 'parking_position' ? 25 : 40;
-    if (isDuplicateStandRef(ref, spot.x, spot.y, dedupDist)) continue;
+  const addedStandPositions: Point2D[] = [];
+  const tryAddStand = (
+    spot: AirportData['parkings'][number],
+    ref: string,
+    dedupDist: number
+  ): boolean => {
+    if (!matchesStandFilter(spot.x, spot.y, config?.standFilter)) return false;
+    if (isDuplicateStandRef(ref, spot.x, spot.y, dedupDist)) return false;
 
-    // Also make sure stand itself is clear of all runways
-    let spotClear = true;
-    for (const rRef of allRunwayRefs) {
+    // Make sure stand itself is clear of active runways
+    for (const rRef of checkedRunwayRefs) {
       const p = proj(rRef, spot.x, spot.y);
       if (p.alongFrac >= -0.04 && p.alongFrac <= 1.04 && p.absPerpM < STAND_RUNWAY_CLEAR_M) {
-        spotClear = false;
-        break;
+        return false;
       }
     }
-    if (!spotClear) continue;
 
     let bestNode: GraphNode | null = null;
     let bestDist = STAND_SNAP_MAX_M;
@@ -739,7 +793,7 @@ export function buildGroundGraph(airport: AirportData): GroundGraph {
         bestNode = cn;
       }
     }
-    if (!bestNode) continue;
+    if (!bestNode) return false;
 
     const standNodeId = nodes.length;
     nodes.push({
@@ -769,10 +823,33 @@ export function buildGroundGraph(airport: AirportData): GroundGraph {
     };
     stands.push(info);
     standById.set(info.id, info);
+    addedStandPositions.push([spot.x, spot.y]);
 
     const pts = seenStandRefs.get(ref);
     if (pts) pts.push([spot.x, spot.y]);
     else seenStandRefs.set(ref, [[spot.x, spot.y]]);
+    return true;
+  };
+
+  for (const spot of sortedParkings) {
+    const ref = spot.ref!.trim();
+    if (!ref) continue;
+    const dedupDist = spot.kind === 'parking_position' ? 25 : 40;
+    tryAddStand(spot, ref, dedupDist);
+  }
+
+  // Fallback for airports whose OSM parking_position nodes lack `ref` tags (e.g. RKPC, RKPK)
+  if (stands.length < 25) {
+    let autoIdx = 1;
+    const unnamed = airport.parkings.filter((p) => p.kind === 'parking_position' && !p.ref);
+    for (const spot of unnamed) {
+      if (addedStandPositions.some(([px, py]) => Math.hypot(px - spot.x, py - spot.y) < 35)) {
+        continue;
+      }
+      if (tryAddStand(spot, `S${autoIdx}`, 25)) {
+        autoIdx++;
+      }
+    }
   }
 
   return {

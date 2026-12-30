@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { getActiveFlowRunways, type AirportConfig } from '../config/airports';
 import {
   airportCrossCoord,
-  getSectorRunways,
   type Aircraft,
   type GroundSnapshot,
 } from '../types/ground';
 
 interface GroundControlPanelProps {
+  airportConfig: AirportConfig;
   snapshot: GroundSnapshot;
   onSelectAircraft: (id: string) => void;
   onAutoGate: (id: string) => void;
@@ -50,6 +51,7 @@ interface QuickAction {
 }
 
 export function GroundControlPanel({
+  airportConfig,
   snapshot,
   onSelectAircraft,
   onAutoGate,
@@ -76,7 +78,11 @@ export function GroundControlPanel({
     [snapshot.aircraft, snapshot.selectedAircraftId]
   );
 
-  const depRunways = getSectorRunways(snapshot.flow, snapshot.sector).departureRunways;
+  const depRunways = getActiveFlowRunways(
+    airportConfig,
+    snapshot.flowId,
+    snapshot.sector
+  ).departureRunways;
 
   useEffect(() => {
     if (!logCollapsed) {

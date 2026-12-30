@@ -285,7 +285,7 @@ export function renderGroundDynamicLayer(
     ctx.textBaseline = 'bottom';
 
     for (const stand of graph.stands) {
-      if (!isStandInSector(stand, snapshot.sector)) continue;
+      if (snapshot.supportsSector && !isStandInSector(stand, snapshot.sector)) continue;
       if (snapshot.occupiedStandIds.has(stand.id)) continue;
       if (stand.x < view.minX || stand.x > view.maxX || stand.y < view.minY || stand.y > view.maxY) {
         continue;

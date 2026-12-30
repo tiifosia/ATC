@@ -107,6 +107,12 @@ function shortTerminalLabel(poly: AirportPolygon): string | undefined {
   if (raw.includes('terminal 1') || raw.includes('제1여객')) return 'T1';
   if (raw.includes('terminal 2') || raw.includes('제2여객')) return 'T2';
   if (raw.includes('concourse') || raw.includes('탑승동')) return 'CONCOURSE';
+  if (raw.includes('cargo') || raw.includes('화물')) return 'CARGO';
+  if (raw.includes('domestic') || raw.includes('국내선')) return 'DOM';
+  if (raw.includes('international') || raw.includes('국제선')) return 'INTL';
+  if (raw.includes('passenger terminal') || raw.includes('여객터미널') || raw.includes('jeju airport')) {
+    return 'TERMINAL';
+  }
   return undefined;
 }
 

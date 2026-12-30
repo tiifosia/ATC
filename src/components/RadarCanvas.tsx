@@ -210,14 +210,14 @@ export function RadarCanvas({
   // Auto-focus camera when entering GROUND mode or switching active control sector
   const prevFitKeyRef = useRef<string>('');
   useEffect(() => {
+    const fitKey = `${airport.meta.icao}:${mode}:${sector}`;
     if (!initializedRef.current) return;
-    const fitKey = mode === 'GROUND' ? `GROUND:${sector}` : 'VIEWER';
     if (prevFitKeyRef.current === fitKey) return;
     prevFitKeyRef.current = fitKey;
     sectorRef.current = sector;
     sectorBoundsRef.current = sectorBounds;
     fitView();
-  }, [mode, sector, sectorBounds, fitView]);
+  }, [airport.meta.icao, mode, sector, sectorBounds, fitView]);
 
   // Smooth camera focus when user clicks a Flight Strip
   useEffect(() => {
@@ -410,7 +410,7 @@ export function RadarCanvas({
         let closestStandId: string | null = null;
         let closestStandDist = 18;
         for (const stand of groundGraphRef.current.stands) {
-          if (!isStandInSector(stand, snap.sector)) continue;
+          if (snap.supportsSector && !isStandInSector(stand, snap.sector)) continue;
           if (snap.occupiedStandIds.has(stand.id)) continue;
           const [px, py] = worldToScreen(stand.x, stand.y, cam, width, height);
           const d = Math.hypot(px - sx, py - sy);

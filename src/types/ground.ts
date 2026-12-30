@@ -1,6 +1,6 @@
 import type { Point2D } from './airport';
 
-export type FlowDirection = 'SOUTH' | 'NORTH';
+export type FlowDirection = string;
 export type ControlSector = 'EAST' | 'WEST' | 'FULL';
 export type TrafficDifficulty = 'CALM' | 'NORMAL' | 'RUSH';
 export type SimSpeed = 0 | 1 | 2 | 4;
@@ -209,8 +209,11 @@ export interface GroundStats {
 }
 
 export interface GroundSnapshot {
+  icao: string;
   flow: FlowDirection;
+  flowId: string;
   sector: ControlSector;
+  supportsSector: boolean;
   difficulty: TrafficDifficulty;
   autoGate: boolean;
   speed: SimSpeed;

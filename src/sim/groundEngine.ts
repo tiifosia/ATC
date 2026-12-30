@@ -1,8 +1,11 @@
 import {
+  getActiveFlowRunways,
+  type AirlinePoolEntry,
+  type AirportConfig,
+} from '../config/airports';
+import {
   DIFFICULTY_CONFIG,
-  FLOW_CONFIG,
   airportCrossCoord,
-  getSectorRunways,
   isStandInSector,
   type Aircraft,
   type ControlSector,
@@ -16,23 +19,6 @@ import {
   type TrafficDifficulty,
 } from '../types/ground';
 import { findGroundPath, headingFromVector, projectPointToRunway } from './groundGraph';
-
-const AIRLINES = [
-  'KAL',
-  'AAR',
-  'JJA',
-  'JNA',
-  'TWB',
-  'ANA',
-  'JAL',
-  'CPA',
-  'UAL',
-  'DAL',
-  'SIA',
-  'DLH',
-] as const;
-
-const AIRCRAFT_TYPES = ['B77W', 'A359', 'A321', 'B738', 'B748'] as const;
 
 const SUBSTEP_MAX_SEC = 0.04;
 const MAX_REAL_DT_SEC = 0.05;
@@ -70,6 +56,7 @@ function lerpHeading(currentDeg: number, targetDeg: number, maxStepDeg: number):
 
 export class GroundSimulationEngine {
   private graph: GroundGraph;
+  private config: AirportConfig;
   private flow: FlowDirection;
   private sector: ControlSector;
   private difficulty: TrafficDifficulty;
@@ -91,17 +78,18 @@ export class GroundSimulationEngine {
   private spawnTimerSec = 0;
   private nextSpawnDelaySec = 18;
   private allRunwayRefs: Set<string>;
+  private activeFlowRunwayRefs: Set<string> = new Set();
   private dirtyListeners: Array<() => void> = [];
 
   constructor(
     graph: GroundGraph,
-    initialFlow: FlowDirection = 'SOUTH',
-    initialSector: ControlSector = 'EAST',
+    config: AirportConfig,
     initialDifficulty: TrafficDifficulty = 'NORMAL'
   ) {
     this.graph = graph;
-    this.flow = initialFlow;
-    this.sector = initialSector;
+    this.config = config;
+    this.flow = config.flows[0].id;
+    this.sector = config.defaultSector;
     this.difficulty = initialDifficulty;
     this.allRunwayRefs = new Set(graph.runwayLines.keys());
     this.stats = {
@@ -112,7 +100,25 @@ export class GroundSimulationEngine {
       score: 0,
       simTimeSec: 0,
     };
-    this.reset(initialFlow, initialSector);
+    this.reset(this.flow, this.sector);
+  }
+
+  private getFlowRunways() {
+    return getActiveFlowRunways(this.config, this.flow, this.sector);
+  }
+
+  private refreshActiveFlowRunwayRefs(): void {
+    const cfg = this.getFlowRunways();
+    const refs = new Set<string>();
+    for (const d of [...cfg.arrivalRunways, ...cfg.departureRunways]) {
+      const end = this.graph.runwayEnds.get(d);
+      if (end) refs.add(end.runwayRef);
+    }
+    this.activeFlowRunwayRefs = refs;
+  }
+
+  private getFlowLabel(flowId: string): string {
+    return this.config.flows.find((f) => f.id === flowId)?.label ?? flowId;
   }
 
   public onImmediateChange(listener: () => void): () => void {
@@ -149,7 +155,7 @@ export class GroundSimulationEngine {
   private sampleSpawnDelaySec(): number {
     const cfg = DIFFICULTY_CONFIG[this.difficulty];
     const base = cfg.spawnMinSec + Math.random() * (cfg.spawnMaxSec - cfg.spawnMinSec);
-    return this.sector === 'FULL' ? base * 0.75 : base;
+    return this.config.supportsSector && this.sector === 'FULL' ? base * 0.75 : base;
   }
 
   public setSpeed(speed: SimSpeed): void {
@@ -163,7 +169,7 @@ export class GroundSimulationEngine {
   }
 
   public setSector(sector: ControlSector): void {
-    if (sector === this.sector) return;
+    if (!this.config.supportsSector || sector === this.sector) return;
     this.reset(this.flow, sector);
   }
 
@@ -171,7 +177,10 @@ export class GroundSimulationEngine {
     if (difficulty === this.difficulty) return;
     this.difficulty = difficulty;
     const cfg = DIFFICULTY_CONFIG[difficulty];
-    const scaledMax = this.sector === 'FULL' ? cfg.spawnMaxSec * 0.75 : cfg.spawnMaxSec;
+    const scaledMax =
+      this.config.supportsSector && this.sector === 'FULL'
+        ? cfg.spawnMaxSec * 0.75
+        : cfg.spawnMaxSec;
     if (this.nextSpawnDelaySec > scaledMax) {
       this.nextSpawnDelaySec = this.sampleSpawnDelaySec();
     }
@@ -195,7 +204,8 @@ export class GroundSimulationEngine {
 
   public reset(flow: FlowDirection = this.flow, sector: ControlSector = this.sector): void {
     this.flow = flow;
-    this.sector = sector;
+    this.sector = this.config.supportsSector ? sector : 'FULL';
+    this.refreshActiveFlowRunwayRefs();
     this.aircraft = [];
     this.selectedAircraftId = null;
     this.occupiedStandIds.clear();
@@ -216,15 +226,23 @@ export class GroundSimulationEngine {
       simTimeSec: 0,
     };
 
-    const cfg = getSectorRunways(flow, sector);
+    const cfg = this.getFlowRunways();
+    const sectorTag = this.config.supportsSector ? ` [${this.sector}]` : '';
+    const isMixed =
+      cfg.arrivalRunways.length === 1 &&
+      cfg.departureRunways.length === 1 &&
+      cfg.arrivalRunways[0] === cfg.departureRunways[0];
+    const rwyText = isMixed
+      ? `MIXED RWY ${cfg.arrivalRunways[0]}`
+      : `ARR ${cfg.arrivalRunways.join('/')} · DEP ${cfg.departureRunways.join('/')}`;
     this.logRadio(
       'ATC',
       undefined,
-      `RKSI GROUND [${sector}] ${flow} FLOW · ${this.difficulty} — ARR ${cfg.arrivalRunways.join('/')} · DEP ${cfg.departureRunways.join('/')}`
+      `${this.config.icao} GROUND${sectorTag} ${this.getFlowLabel(flow)} · ${this.difficulty} — ${rwyText}`
     );
 
-    // Spawn initial traffic sized for the active sector
-    if (sector === 'FULL') {
+    // Spawn initial traffic sized for the active airport/sector
+    if (this.config.supportsSector && this.sector === 'FULL') {
       this.spawnArrival();
       this.spawnArrival();
       this.spawnDeparture();
@@ -252,8 +270,11 @@ export class GroundSimulationEngine {
 
   public getSnapshot(): GroundSnapshot {
     return {
+      icao: this.config.icao,
       flow: this.flow,
+      flowId: this.flow,
       sector: this.sector,
+      supportsSector: this.config.supportsSector,
       difficulty: this.difficulty,
       autoGate: this.autoGate,
       speed: this.speed,
@@ -308,23 +329,35 @@ export class GroundSimulationEngine {
     }
   }
 
-  private generateCallsign(): string {
+  private pickAirlineEntry(): AirlinePoolEntry {
+    const pool = this.config.airlines;
+    const totalWeight = pool.reduce((s, e) => s + (e.weight ?? 1), 0);
+    let r = Math.random() * totalWeight;
+    for (const entry of pool) {
+      r -= entry.weight ?? 1;
+      if (r <= 0) return entry;
+    }
+    return pool[0];
+  }
+
+  private generateCallsign(airlineCode: string): string {
     for (let attempt = 0; attempt < 40; attempt++) {
-      const airline = AIRLINES[Math.floor(Math.random() * AIRLINES.length)];
+      const code = attempt < 15 ? airlineCode : this.pickAirlineEntry().code;
       const num = 100 + Math.floor(Math.random() * 899);
-      const cs = `${airline}${num}`;
+      const cs = `${code}${num}`;
       if (!this.usedCallsigns.has(cs)) {
         this.usedCallsigns.add(cs);
         return cs;
       }
     }
-    const fallback = `KAL${this.nextAircraftSeq * 17}`;
+    const fallback = `${airlineCode}${this.nextAircraftSeq * 17}`;
     this.usedCallsigns.add(fallback);
     return fallback;
   }
 
-  private randomAircraftType(): string {
-    return AIRCRAFT_TYPES[Math.floor(Math.random() * AIRCRAFT_TYPES.length)];
+  private randomAircraftType(entry?: AirlinePoolEntry): string {
+    const types = entry?.aircraftTypes ?? this.config.defaultAircraftTypes;
+    return types[Math.floor(Math.random() * types.length)] ?? 'A321';
   }
 
   private computeStatusBadge(ac: InternalAircraft): string {
@@ -370,7 +403,7 @@ export class GroundSimulationEngine {
   }
 
   private activeRunwayDesignator(runwayRef: string): string {
-    const cfg = FLOW_CONFIG[this.flow];
+    const cfg = this.getFlowRunways();
     const allFlowDesigs = [...cfg.arrivalRunways, ...cfg.departureRunways];
     for (const d of allFlowDesigs) {
       const end = this.graph.runwayEnds.get(d);
@@ -423,7 +456,7 @@ export class GroundSimulationEngine {
 
         if (pArr.signedPerpM >= 90 && pArr.absPerpM <= 185) {
           let clearOfOthers = true;
-          for (const otherRef of this.allRunwayRefs) {
+          for (const otherRef of this.activeFlowRunwayRefs) {
             if (otherRef === end.runwayRef) continue;
             const pO = projectPointToRunway(this.graph, otherRef, n.x, n.y);
             if (pO.alongFrac >= -0.04 && pO.alongFrac <= 1.04 && pO.absPerpM < 85) {
@@ -479,21 +512,31 @@ export class GroundSimulationEngine {
   }
 
   public spawnArrival(): boolean {
-    const arrRunways = getSectorRunways(this.flow, this.sector).arrivalRunways;
+    const arrRunways = this.getFlowRunways().arrivalRunways;
     const freeRunways = arrRunways.filter((desig) => {
       const end = this.graph.runwayEnds.get(desig);
       if (!end) return false;
-      return !this.aircraft.some(
-        (ac) =>
+      // Mixed-mode safety: delay new arrivals if ANY aircraft is landing, vacating, lining up,
+      // taking off, or physically sitting within 45m of the same runway surface
+      return !this.aircraft.some((ac) => {
+        if (ac.phase === 'AIRBORNE' || ac.phase === 'PARKED' || ac.phase === 'REQ_PUSHBACK') {
+          return false;
+        }
+        const acEnd = this.graph.runwayEnds.get(ac.assignedRunway);
+        if (
           (ac.phase === 'LANDING_ROLL' ||
             ac.phase === 'VACATING' ||
             ac.phase === 'LINEUP_TAKEOFF') &&
-          ac.assignedRunway === desig
-      );
+          acEnd?.runwayRef === end.runwayRef
+        ) {
+          return true;
+        }
+        const p = projectPointToRunway(this.graph, end.runwayRef, ac.x, ac.y);
+        return p.alongFrac >= -0.02 && p.alongFrac <= 1.02 && p.absPerpM < 45;
+      });
     });
     if (freeRunways.length === 0) return false;
 
-    // Shuffle candidate runways so traffic balances across East & West outer runways
     const ordered = [...freeRunways].sort(() => Math.random() - 0.5);
     for (const desig of ordered) {
       const end = this.graph.runwayEnds.get(desig);
@@ -502,11 +545,12 @@ export class GroundSimulationEngine {
       if (!plan || plan.fullPath.length < 3) continue;
 
       const startNode = this.graph.nodes[plan.fullPath[0]];
-      const callsign = this.generateCallsign();
+      const airline = this.pickAirlineEntry();
+      const callsign = this.generateCallsign(airline.code);
       const ac: InternalAircraft = {
         id: `ac-${this.nextAircraftSeq++}`,
         callsign,
-        aircraftType: this.randomAircraftType(),
+        aircraftType: this.randomAircraftType(airline),
         role: 'ARR',
         phase: 'LANDING_ROLL',
         x: startNode.x,
@@ -539,7 +583,9 @@ export class GroundSimulationEngine {
 
   private pickUnoccupiedStands(): StandInfo[] {
     return this.graph.stands.filter(
-      (s) => isStandInSector(s, this.sector) && !this.occupiedStandIds.has(s.id)
+      (s) =>
+        (!this.config.supportsSector || isStandInSector(s, this.sector)) &&
+        !this.occupiedStandIds.has(s.id)
     );
   }
 
@@ -547,7 +593,7 @@ export class GroundSimulationEngine {
     const emptyStands = this.pickUnoccupiedStands();
     if (emptyStands.length === 0) return false;
 
-    const depRunways = getSectorRunways(this.flow, this.sector).departureRunways;
+    const depRunways = this.getFlowRunways().departureRunways;
     // Prefer stands with a visible pushback edge (>= 15m) so pushback animation reads clearly
     const longPush = emptyStands
       .filter((s) => {
@@ -587,12 +633,13 @@ export class GroundSimulationEngine {
             ? depRunways[0]
             : depRunways[1];
 
-      const callsign = this.generateCallsign();
+      const airline = this.pickAirlineEntry();
+      const callsign = this.generateCallsign(airline.code);
       this.occupiedStandIds.add(stand.id);
       const ac: InternalAircraft = {
         id: `ac-${this.nextAircraftSeq++}`,
         callsign,
-        aircraftType: this.randomAircraftType(),
+        aircraftType: this.randomAircraftType(airline),
         role: 'DEP',
         phase: 'REQ_PUSHBACK',
         x: stand.x,
@@ -634,7 +681,7 @@ export class GroundSimulationEngine {
     if (standId) {
       const chosen = this.graph.standById.get(standId);
       if (!chosen) return false;
-      if (!isStandInSector(chosen, this.sector)) return false;
+      if (this.config.supportsSector && !isStandInSector(chosen, this.sector)) return false;
       if (this.occupiedStandIds.has(chosen.id) && chosen.id !== ac.assignedStandId) return false;
       candidates.push(chosen);
     } else {
@@ -867,7 +914,7 @@ export class GroundSimulationEngine {
       this.nextSpawnDelaySec = this.sampleSpawnDelaySec();
       const diffCfg = DIFFICULTY_CONFIG[this.difficulty];
       const maxActive =
-        this.sector === 'FULL'
+        this.config.supportsSector && this.sector === 'FULL'
           ? Math.round(diffCfg.maxActiveBase * 1.5)
           : diffCfg.maxActiveBase;
       const activeCount = this.aircraft.filter(
@@ -1165,10 +1212,11 @@ export class GroundSimulationEngine {
         }
       }
 
-      // Auto-stop at Hold Short node for any un-cleared runway crossing
+      // Auto-stop at Hold Short node for any un-cleared ACTIVE runway crossing
       if (
         (ac.phase === 'TAXI_IN' || ac.phase === 'TAXI_OUT') &&
         nextNode.holdShortRunway &&
+        this.activeFlowRunwayRefs.has(nextNode.holdShortRunway) &&
         ac.pathIndex < ac.pathNodeIds.length - 1
       ) {
         const rRef = nextNode.holdShortRunway;
@@ -1358,14 +1406,15 @@ export class GroundSimulationEngine {
       }
     }
 
-    // Runway Incursion detection
+    // Runway Incursion detection (also catches mixed-mode double-occupancy on same runway)
     const activeIncKeys = new Set<string>();
     for (const [rwyRef, rollers] of rollingByRwy.entries()) {
       for (const ac of this.aircraft) {
         if (ac.phase === 'AIRBORNE' || ac.phase === 'PARKED' || ac.phase === 'REQ_PUSHBACK') {
           continue;
         }
-        if (rollers.has(ac.id)) continue;
+        // Skip only if this aircraft is the sole roller on this runway
+        if (rollers.size === 1 && rollers.has(ac.id)) continue;
         const p = projectPointToRunway(this.graph, rwyRef, ac.x, ac.y);
         if (p.alongFrac >= -0.02 && p.alongFrac <= 1.02 && p.absPerpM < 40) {
           ac.incursionActive = true;
