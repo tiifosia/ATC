@@ -1,11 +1,14 @@
-import type { AirportData, Point2D } from '../types/airport';
-import type {
-  GraphEdge,
-  GraphNode,
-  GroundGraph,
-  RunwayEndInfo,
-  RunwayLineInfo,
-  StandInfo,
+import type { AirportData, Point2D, WorldBounds } from '../types/airport';
+import {
+  getSectorRunways,
+  isStandInSector,
+  type ControlSector,
+  type GraphEdge,
+  type GraphNode,
+  type GroundGraph,
+  type RunwayEndInfo,
+  type RunwayLineInfo,
+  type StandInfo,
 } from '../types/ground';
 
 const SNAP_M = 3.5;
@@ -831,4 +834,51 @@ export function findGroundPath(
   }
 
   return null;
+}
+
+/**
+ * Compute world-space AABB focusing on the active control sector's runway pair and adjacent stands.
+ */
+export function computeSectorBounds(
+  graph: GroundGraph,
+  airportBounds: WorldBounds,
+  sector: ControlSector
+): WorldBounds {
+  if (sector === 'FULL') return airportBounds;
+
+  const { arrivalRunways, departureRunways } = getSectorRunways('SOUTH', sector);
+  const targetDesigs = [...arrivalRunways, ...departureRunways];
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  const include = (x: number, y: number) => {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  };
+
+  for (const desig of targetDesigs) {
+    const end = graph.runwayEnds.get(desig);
+    if (!end) continue;
+    include(end.threshold[0], end.threshold[1]);
+    include(end.farEnd[0], end.farEnd[1]);
+  }
+
+  for (const s of graph.stands) {
+    if (isStandInSector(s, sector)) {
+      include(s.x, s.y);
+    }
+  }
+
+  if (!Number.isFinite(minX)) return airportBounds;
+  const pad = 260;
+  return {
+    minX: minX - pad,
+    maxX: maxX + pad,
+    minY: minY - pad,
+    maxY: maxY + pad,
+  };
 }

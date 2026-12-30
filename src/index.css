@@ -303,12 +303,31 @@ body,
   flex-wrap: wrap;
 }
 
+.gc-group,
 .gc-flow-group,
 .gc-speed-group,
 .gc-stats-group {
   display: flex;
   align-items: center;
   gap: 5px;
+}
+
+.gc-sector-btn.is-active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.72);
+  color: #e0f2fe;
+}
+
+.gc-diff-btn.is-active {
+  background: rgba(251, 146, 60, 0.2);
+  border-color: rgba(251, 146, 60, 0.72);
+  color: #ffedd5;
+}
+
+.gc-autogate-btn.is-active {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: rgba(56, 189, 248, 0.75);
+  color: #bae6fd;
 }
 
 .gc-flow-info {
@@ -375,7 +394,7 @@ body,
   top: var(--top-hud-bottom, 120px);
   right: 14px;
   bottom: 158px;
-  width: 244px;
+  width: 280px;
   z-index: 10;
   display: flex;
   flex-direction: column;
@@ -496,6 +515,77 @@ body,
   padding: 1px 5px;
   border-radius: 3px;
   letter-spacing: 0.03em;
+}
+
+.gc-strip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px;
+}
+
+.gc-strip-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.gc-qa-btn {
+  flex: 0 0 auto;
+  padding: 5px 7px;
+  border-radius: 3px;
+  border: 1px solid rgba(74, 108, 134, 0.5);
+  background: rgba(20, 30, 42, 0.92);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: filter 100ms ease, transform 80ms ease;
+}
+
+.gc-qa-btn:hover {
+  filter: brightness(1.22);
+}
+
+.gc-qa-btn:active {
+  transform: scale(0.96);
+}
+
+.qa-arr {
+  border-color: rgba(56, 189, 248, 0.72);
+  background: rgba(14, 116, 144, 0.45);
+  color: #e0f2fe;
+}
+
+.qa-dep {
+  border-color: rgba(251, 146, 60, 0.72);
+  background: rgba(154, 52, 18, 0.45);
+  color: #ffedd5;
+}
+
+.qa-warn {
+  border-color: rgba(245, 158, 11, 0.9);
+  background: rgba(180, 83, 9, 0.58);
+  color: #fef3c7;
+}
+
+.qa-go {
+  border-color: rgba(72, 213, 151, 0.85);
+  background: rgba(6, 95, 70, 0.6);
+  color: #d1fae5;
+}
+
+.qa-hold {
+  border-color: rgba(239, 68, 68, 0.75);
+  background: rgba(127, 29, 29, 0.55);
+  color: #fee2e2;
+}
+
+.badge-yield {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
 }
 
 .badge-ok {
@@ -709,7 +799,7 @@ body,
 
 @media (max-width: 980px) {
   .gc-strip-panel {
-    width: 214px;
+    width: 248px;
     bottom: 168px;
   }
 

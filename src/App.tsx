@@ -2,13 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GroundControlPanel } from './components/GroundControlPanel';
 import { RadarCanvas } from './components/RadarCanvas';
 import { GroundSimulationEngine } from './sim/groundEngine';
-import { buildGroundGraph } from './sim/groundGraph';
+import { buildGroundGraph, computeSectorBounds } from './sim/groundGraph';
 import type { AirportData, AppMode, LayerVisibility, RadarReadout } from './types/airport';
 import {
-  FLOW_CONFIG,
+  getSectorRunways,
+  type ControlSector,
   type FlowDirection,
   type GroundSnapshot,
   type SimSpeed,
+  type TrafficDifficulty,
 } from './types/ground';
 import { formatLatLon, metersToLatLon } from './utils/projection';
 
@@ -36,6 +38,9 @@ const SPEED_OPTIONS: Array<{ value: SimSpeed; label: string }> = [
   { value: 2, label: '2×' },
   { value: 4, label: '4×' },
 ];
+
+const SECTOR_OPTIONS: ControlSector[] = ['EAST', 'WEST', 'FULL'];
+const DIFFICULTY_OPTIONS: TrafficDifficulty[] = ['CALM', 'NORMAL', 'RUSH'];
 
 function computeScaleBar(pixelsPerMeter: number): { label: string; widthPx: number } {
   const candidates = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000];
@@ -131,7 +136,7 @@ export function App() {
 
   useEffect(() => {
     if (!groundGraph) return;
-    const engine = new GroundSimulationEngine(groundGraph, 'SOUTH');
+    const engine = new GroundSimulationEngine(groundGraph, 'SOUTH', 'EAST', 'NORMAL');
     engineRef.current = engine;
     const sync = () => setGroundSnapshot(engine.getSnapshot());
     sync();
@@ -205,6 +210,20 @@ export function App() {
     engineRef.current?.setFlow(flow);
   }, []);
 
+  const handleSetSector = useCallback((sector: ControlSector) => {
+    engineRef.current?.setSector(sector);
+  }, []);
+
+  const handleSetDifficulty = useCallback((difficulty: TrafficDifficulty) => {
+    engineRef.current?.setDifficulty(difficulty);
+  }, []);
+
+  const handleToggleAutoGate = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.setAutoGate(!engine.isAutoGateEnabled());
+  }, []);
+
   const handleSetSpeed = useCallback((speed: SimSpeed) => {
     engineRef.current?.setSpeed(speed);
   }, []);
@@ -229,7 +248,14 @@ export function App() {
     [readout.pixelsPerMeter]
   );
 
-  const flowCfg = groundSnapshot ? FLOW_CONFIG[groundSnapshot.flow] : FLOW_CONFIG.SOUTH;
+  const activeSector: ControlSector = groundSnapshot?.sector ?? 'EAST';
+  const activeFlow: FlowDirection = groundSnapshot?.flow ?? 'SOUTH';
+  const flowCfg = getSectorRunways(activeFlow, activeSector);
+
+  const sectorBounds = useMemo(() => {
+    if (mode !== 'GROUND' || !groundGraph || !airport) return null;
+    return computeSectorBounds(groundGraph, airport.meta.boundsMeters, activeSector);
+  }, [mode, groundGraph, airport, activeSector]);
 
   return (
     <div
@@ -243,6 +269,8 @@ export function App() {
           resetSignal={resetSignal}
           onReadoutChange={setReadout}
           mode={mode}
+          sector={activeSector}
+          sectorBounds={sectorBounds}
           groundGraph={groundGraph}
           groundEngine={engineRef.current}
           onGroundSnapshotTick={handleGroundTick}
@@ -314,9 +342,39 @@ export function App() {
           </div>
         </header>
 
-        {/* Ground Mode Control Bar (Flow, Speed, Stats) */}
+        {/* Ground Mode Control Bar (Sector, Difficulty, Flow, Auto Gate, Speed, Stats) */}
         {mode === 'GROUND' && groundSnapshot && (
           <div className="hud-panel hud-ground-bar" aria-label="Ground Simulation Controls">
+            <div className="gc-group" aria-label="Sector">
+              {SECTOR_OPTIONS.map((sec) => (
+                <button
+                  key={sec}
+                  type="button"
+                  className={`gc-mini-btn gc-sector-btn ${
+                    groundSnapshot.sector === sec ? 'is-active' : ''
+                  }`}
+                  onClick={() => handleSetSector(sec)}
+                >
+                  {sec}
+                </button>
+              ))}
+            </div>
+            <div className="hud-divider-v" />
+            <div className="gc-group" aria-label="Traffic Difficulty">
+              {DIFFICULTY_OPTIONS.map((diff) => (
+                <button
+                  key={diff}
+                  type="button"
+                  className={`gc-mini-btn gc-diff-btn ${
+                    groundSnapshot.difficulty === diff ? 'is-active' : ''
+                  }`}
+                  onClick={() => handleSetDifficulty(diff)}
+                >
+                  {diff}
+                </button>
+              ))}
+            </div>
+            <div className="hud-divider-v" />
             <div className="gc-flow-group">
               <button
                 type="button"
@@ -336,6 +394,17 @@ export function App() {
                 ARR {flowCfg.arrivalRunways.join('/')} · DEP {flowCfg.departureRunways.join('/')}
               </span>
             </div>
+            <div className="hud-divider-v" />
+            <button
+              type="button"
+              className={`gc-mini-btn gc-autogate-btn ${
+                groundSnapshot.autoGate ? 'is-active' : ''
+              }`}
+              aria-pressed={groundSnapshot.autoGate}
+              onClick={handleToggleAutoGate}
+            >
+              AUTO GATE: {groundSnapshot.autoGate ? 'ON' : 'OFF'}
+            </button>
             <div className="hud-divider-v" />
             <div className="gc-speed-group">
               {SPEED_OPTIONS.map((opt) => (

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react';
 import {
-  FLOW_CONFIG,
+  airportCrossCoord,
+  getSectorRunways,
   type Aircraft,
   type GroundSnapshot,
 } from '../types/ground';
@@ -42,6 +43,12 @@ function needsAttention(ac: Aircraft): boolean {
   );
 }
 
+interface QuickAction {
+  label: string;
+  tone: 'arr' | 'dep' | 'warn' | 'go' | 'hold';
+  run: () => void;
+}
+
 export function GroundControlPanel({
   snapshot,
   onSelectAircraft,
@@ -68,11 +75,56 @@ export function GroundControlPanel({
     [snapshot.aircraft, snapshot.selectedAircraftId]
   );
 
-  const depRunways = FLOW_CONFIG[snapshot.flow].departureRunways;
+  const depRunways = getSectorRunways(snapshot.flow, snapshot.sector).departureRunways;
 
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [snapshot.radioLog.length]);
+
+  const getQuickAction = (ac: Aircraft): QuickAction | null => {
+    if (ac.role === 'ARR' && ac.phase === 'WAIT_GATE') {
+      return { label: 'AUTO GATE', tone: 'arr', run: () => onAutoGate(ac.id) };
+    }
+    if (ac.phase === 'HOLD_SHORT_CROSS') {
+      return {
+        label: `CROSS ${ac.holdShortRunwayLabel ?? 'RWY'}`,
+        tone: 'warn',
+        run: () => onCrossRunway(ac.id),
+      };
+    }
+    if (ac.role === 'DEP' && ac.phase === 'REQ_PUSHBACK') {
+      return { label: 'PUSHBACK', tone: 'dep', run: () => onPushback(ac.id) };
+    }
+    if (ac.role === 'DEP' && ac.phase === 'WAIT_TAXI_OUT') {
+      const bestDep =
+        depRunways.length === 1
+          ? depRunways[0]
+          : airportCrossCoord(ac.x, ac.y) >= 0
+            ? depRunways[0]
+            : depRunways[1];
+      return {
+        label: `TAXI ${bestDep}`,
+        tone: 'dep',
+        run: () => onTaxiRunway(ac.id, bestDep),
+      };
+    }
+    if (ac.role === 'DEP' && ac.phase === 'HOLD_SHORT_DEP') {
+      return { label: 'TAKEOFF', tone: 'go', run: () => onTakeoff(ac.id) };
+    }
+    if (
+      ac.manualHold &&
+      (ac.phase === 'TAXI_IN' || ac.phase === 'TAXI_OUT' || ac.phase === 'VACATING')
+    ) {
+      return { label: 'CONTINUE', tone: 'go', run: () => onToggleHold(ac.id) };
+    }
+    if (
+      ac.conflictLevel !== 'none' &&
+      (ac.phase === 'TAXI_IN' || ac.phase === 'TAXI_OUT' || ac.phase === 'VACATING')
+    ) {
+      return { label: 'HOLD', tone: 'hold', run: () => onToggleHold(ac.id) };
+    }
+    return null;
+  };
 
   const canAutoGate =
     selected?.role === 'ARR' &&
@@ -107,35 +159,66 @@ export function GroundControlPanel({
             const isSel = ac.id === snapshot.selectedAircraftId;
             const alert = ac.incursionActive || ac.conflictLevel === 'conflict';
             const awaiting = needsAttention(ac);
+            const qa = getQuickAction(ac);
             return (
-              <button
+              <div
                 key={ac.id}
-                type="button"
+                role="button"
+                tabIndex={0}
                 className={`gc-strip ${ac.role === 'ARR' ? 'is-arr' : 'is-dep'} ${
                   isSel ? 'is-selected' : ''
                 } ${alert ? 'is-alert' : ''}`}
                 onClick={() => onSelectAircraft(ac.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectAircraft(ac.id);
+                  }
+                }}
               >
-                <div className="gc-strip-top">
-                  <span className="gc-strip-cs">{ac.callsign}</span>
-                  <span className="gc-strip-role">{ac.role}</span>
-                  <span className="gc-strip-type">{ac.aircraftType}</span>
+                <div className="gc-strip-row">
+                  <div className="gc-strip-main">
+                    <div className="gc-strip-top">
+                      <span className="gc-strip-cs">{ac.callsign}</span>
+                      <span className="gc-strip-role">{ac.role}</span>
+                      <span className="gc-strip-type">{ac.aircraftType}</span>
+                    </div>
+                    <div className="gc-strip-bottom">
+                      <span className="gc-strip-route">
+                        {ac.role === 'ARR'
+                          ? `${ac.assignedRunway} → ${ac.assignedStandRef ?? 'GATE?'}`
+                          : `${ac.assignedStandRef ?? 'TAXI'} → ${ac.assignedRunway}`}
+                      </span>
+                      <span
+                        className={`gc-badge ${
+                          alert
+                            ? 'badge-alert'
+                            : awaiting
+                              ? 'badge-warn'
+                              : ac.yieldingToTraffic && ac.speedMps < 1.5
+                                ? 'badge-yield'
+                                : 'badge-ok'
+                        }`}
+                      >
+                        {ac.statusBadge}
+                      </span>
+                    </div>
+                  </div>
+                  {qa && (
+                    <button
+                      type="button"
+                      className={`gc-qa-btn qa-${qa.tone}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectAircraft(ac.id);
+                        qa.run();
+                      }}
+                    >
+                      {qa.label}
+                    </button>
+                  )}
                 </div>
-                <div className="gc-strip-bottom">
-                  <span className="gc-strip-route">
-                    {ac.role === 'ARR'
-                      ? `${ac.assignedRunway} → ${ac.assignedStandRef ?? 'GATE?'}`
-                      : `${ac.assignedStandRef ?? 'TAXI'} → ${ac.assignedRunway}`}
-                  </span>
-                  <span
-                    className={`gc-badge ${
-                      alert ? 'badge-alert' : awaiting ? 'badge-warn' : 'badge-ok'
-                    }`}
-                  >
-                    {ac.statusBadge}
-                  </span>
-                </div>
-              </button>
+              </div>
             );
           })}
         </div>

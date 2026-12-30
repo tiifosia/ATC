@@ -1,5 +1,15 @@
 import type { CameraState, WorldBounds } from '../types/airport';
-import type { Aircraft, GroundGraph, GroundSnapshot } from '../types/ground';
+import {
+  RKSI_ALONG_X,
+  RKSI_ALONG_Y,
+  RKSI_CROSS_X,
+  RKSI_CROSS_Y,
+  isStandInSector,
+  type Aircraft,
+  type ControlSector,
+  type GroundGraph,
+  type GroundSnapshot,
+} from '../types/ground';
 import { screenToWorld, worldToScreen } from '../utils/projection';
 
 const COLORS = {
@@ -176,6 +186,60 @@ export function renderRoutingGraphOverlay(
   ctx.restore();
 }
 
+/**
+ * Dim the inactive half of RKSI when operating in EAST or WEST solo sector mode.
+ */
+export function renderSectorDimmingOverlay(
+  ctx: CanvasRenderingContext2D,
+  sector: ControlSector,
+  camera: CameraState,
+  width: number,
+  height: number
+): void {
+  if (sector === 'FULL') return;
+
+  const boundaryCross = sector === 'EAST' ? -80 : 80;
+  const farCross = sector === 'EAST' ? -14000 : 14000;
+  const spanAlong = 14000;
+
+  const toWorld = (cross: number, along: number): [number, number] => [
+    cross * RKSI_CROSS_X + along * RKSI_ALONG_X,
+    cross * RKSI_CROSS_Y + along * RKSI_ALONG_Y,
+  ];
+
+  const corners: Array<[number, number]> = [
+    toWorld(boundaryCross, -spanAlong),
+    toWorld(boundaryCross, spanAlong),
+    toWorld(farCross, spanAlong),
+    toWorld(farCross, -spanAlong),
+  ];
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(4, 7, 10, 0.56)';
+  ctx.beginPath();
+  const [x0, y0] = worldToScreen(corners[0][0], corners[0][1], camera, width, height);
+  ctx.moveTo(x0, y0);
+  for (let i = 1; i < corners.length; i++) {
+    const [xi, yi] = worldToScreen(corners[i][0], corners[i][1], camera, width, height);
+    ctx.lineTo(xi, yi);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  // Subtle sector divider line along runway orientation
+  const [bx0, by0] = worldToScreen(corners[0][0], corners[0][1], camera, width, height);
+  const [bx1, by1] = worldToScreen(corners[1][0], corners[1][1], camera, width, height);
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.28)';
+  ctx.lineWidth = 1.25;
+  ctx.setLineDash([8, 8]);
+  ctx.beginPath();
+  ctx.moveTo(bx0, by0);
+  ctx.lineTo(bx1, by1);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+
 function isAwaitingAtc(ac: Aircraft): boolean {
   return (
     ac.phase === 'WAIT_GATE' ||
@@ -221,6 +285,7 @@ export function renderGroundDynamicLayer(
     ctx.textBaseline = 'bottom';
 
     for (const stand of graph.stands) {
+      if (!isStandInSector(stand, snapshot.sector)) continue;
       if (snapshot.occupiedStandIds.has(stand.id)) continue;
       if (stand.x < view.minX || stand.x > view.maxX || stand.y < view.minY || stand.y > view.maxY) {
         continue;
@@ -433,7 +498,9 @@ export function renderGroundDynamicLayer(
         ? '#FCA5A5'
         : awaiting
           ? '#FCD34D'
-          : COLORS.tagMuted;
+          : ac.yieldingToTraffic && ac.speedMps < 1.5
+            ? '#7DD3FC'
+            : COLORS.tagMuted;
     ctx.fillText(line2, tx + 6, ty + 14);
   }
   ctx.restore();

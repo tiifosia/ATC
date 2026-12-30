@@ -1,7 +1,64 @@
 import type { Point2D } from './airport';
 
 export type FlowDirection = 'SOUTH' | 'NORTH';
+export type ControlSector = 'EAST' | 'WEST' | 'FULL';
+export type TrafficDifficulty = 'CALM' | 'NORMAL' | 'RUSH';
 export type SimSpeed = 0 | 1 | 2 | 4;
+
+export interface DifficultyConfig {
+  maxActiveBase: number;
+  spawnMinSec: number;
+  spawnMaxSec: number;
+}
+
+export const DIFFICULTY_CONFIG: Record<TrafficDifficulty, DifficultyConfig> = {
+  CALM: { maxActiveBase: 4, spawnMinSec: 28, spawnMaxSec: 38 },
+  NORMAL: { maxActiveBase: 7, spawnMinSec: 16, spawnMaxSec: 24 },
+  RUSH: { maxActiveBase: 12, spawnMinSec: 8, spawnMaxSec: 14 },
+};
+
+/**
+ * RKSI ~145° runway axis unit vectors in local meter coords (x: East+, y: North+).
+ * Used to split EAST vs WEST sectors cleanly along the terminal midline.
+ */
+export const RKSI_ALONG_X = 0.573576;
+export const RKSI_ALONG_Y = -0.819152;
+export const RKSI_CROSS_X = 0.819152;
+export const RKSI_CROSS_Y = 0.573576;
+
+export function airportCrossCoord(x: number, y: number): number {
+  return x * RKSI_CROSS_X + y * RKSI_CROSS_Y;
+}
+
+export function isStandInSector(stand: Pick<StandInfo, 'x' | 'y'>, sector: ControlSector): boolean {
+  if (sector === 'FULL') return true;
+  const c = airportCrossCoord(stand.x, stand.y);
+  if (sector === 'EAST') return c >= -30 && c <= 1020;
+  return c <= 30 && c >= -980;
+}
+
+export function getSectorRunways(
+  flow: FlowDirection,
+  sector: ControlSector
+): { arrivalRunways: string[]; departureRunways: string[] } {
+  const cfg = FLOW_CONFIG[flow];
+  if (sector === 'EAST') {
+    return {
+      arrivalRunways: [cfg.arrivalRunways[0]],
+      departureRunways: [cfg.departureRunways[0]],
+    };
+  }
+  if (sector === 'WEST') {
+    return {
+      arrivalRunways: [cfg.arrivalRunways[1]],
+      departureRunways: [cfg.departureRunways[1]],
+    };
+  }
+  return {
+    arrivalRunways: [...cfg.arrivalRunways],
+    departureRunways: [...cfg.departureRunways],
+  };
+}
 
 export interface RunwayFlowConfig {
   arrivalRunways: [string, string];
@@ -128,6 +185,7 @@ export interface Aircraft {
   holdShortRunwayLabel?: string;
   clearedToCrossRunways: string[];
   manualHold: boolean;
+  yieldingToTraffic: boolean;
   conflictLevel: 'none' | 'caution' | 'conflict';
   incursionActive: boolean;
   statusBadge: string;
@@ -152,6 +210,9 @@ export interface GroundStats {
 
 export interface GroundSnapshot {
   flow: FlowDirection;
+  sector: ControlSector;
+  difficulty: TrafficDifficulty;
+  autoGate: boolean;
   speed: SimSpeed;
   aircraft: Aircraft[];
   selectedAircraftId: string | null;

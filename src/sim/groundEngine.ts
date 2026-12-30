@@ -1,6 +1,11 @@
 import {
+  DIFFICULTY_CONFIG,
   FLOW_CONFIG,
+  airportCrossCoord,
+  getSectorRunways,
+  isStandInSector,
   type Aircraft,
+  type ControlSector,
   type FlowDirection,
   type GroundGraph,
   type GroundSnapshot,
@@ -8,6 +13,7 @@ import {
   type RadioLogEntry,
   type SimSpeed,
   type StandInfo,
+  type TrafficDifficulty,
 } from '../types/ground';
 import { findGroundPath, headingFromVector, projectPointToRunway } from './groundGraph';
 
@@ -28,11 +34,18 @@ const AIRLINES = [
 
 const AIRCRAFT_TYPES = ['B77W', 'A359', 'A321', 'B738', 'B748'] as const;
 
-const MAX_CONCURRENT_AIRCRAFT = 10;
-const SPAWN_INTERVAL_SEC = 25;
 const SUBSTEP_MAX_SEC = 0.04;
 const MAX_REAL_DT_SEC = 0.05;
 const MAX_RADIO_LOG = 80;
+
+// Taxiway following AI constants (prevents rear-end collisions on taxiways while keeping
+// runway incursions and head-on/crossing conflicts under ATC responsibility)
+const FOLLOW_DETECT_M = 110;
+const FOLLOW_STOP_M = 58;
+const FOLLOW_RESUME_M = 72;
+const FOLLOW_CONE_DEG = 35;
+const FOLLOW_SAME_DIR_DEG = 50;
+const FOLLOW_STATIONARY_MAX_DEG = 125;
 
 interface InternalAircraft extends Aircraft {
   landingRunwayRef?: string;
@@ -58,6 +71,9 @@ function lerpHeading(currentDeg: number, targetDeg: number, maxStepDeg: number):
 export class GroundSimulationEngine {
   private graph: GroundGraph;
   private flow: FlowDirection;
+  private sector: ControlSector;
+  private difficulty: TrafficDifficulty;
+  private autoGate = false;
   private speed: SimSpeed = 1;
   private aircraft: InternalAircraft[] = [];
   private selectedAircraftId: string | null = null;
@@ -73,12 +89,20 @@ export class GroundSimulationEngine {
   private nextAircraftSeq = 1;
   private nextLogId = 1;
   private spawnTimerSec = 0;
+  private nextSpawnDelaySec = 18;
   private allRunwayRefs: Set<string>;
   private dirtyListeners: Array<() => void> = [];
 
-  constructor(graph: GroundGraph, initialFlow: FlowDirection = 'SOUTH') {
+  constructor(
+    graph: GroundGraph,
+    initialFlow: FlowDirection = 'SOUTH',
+    initialSector: ControlSector = 'EAST',
+    initialDifficulty: TrafficDifficulty = 'NORMAL'
+  ) {
     this.graph = graph;
     this.flow = initialFlow;
+    this.sector = initialSector;
+    this.difficulty = initialDifficulty;
     this.allRunwayRefs = new Set(graph.runwayLines.keys());
     this.stats = {
       arrivalsCompleted: 0,
@@ -88,7 +112,7 @@ export class GroundSimulationEngine {
       score: 0,
       simTimeSec: 0,
     };
-    this.reset(initialFlow);
+    this.reset(initialFlow, initialSector);
   }
 
   public onImmediateChange(listener: () => void): () => void {
@@ -106,8 +130,26 @@ export class GroundSimulationEngine {
     return this.flow;
   }
 
+  public getSector(): ControlSector {
+    return this.sector;
+  }
+
+  public getDifficulty(): TrafficDifficulty {
+    return this.difficulty;
+  }
+
+  public isAutoGateEnabled(): boolean {
+    return this.autoGate;
+  }
+
   public getSpeed(): SimSpeed {
     return this.speed;
+  }
+
+  private sampleSpawnDelaySec(): number {
+    const cfg = DIFFICULTY_CONFIG[this.difficulty];
+    const base = cfg.spawnMinSec + Math.random() * (cfg.spawnMaxSec - cfg.spawnMinSec);
+    return this.sector === 'FULL' ? base * 0.75 : base;
   }
 
   public setSpeed(speed: SimSpeed): void {
@@ -117,11 +159,43 @@ export class GroundSimulationEngine {
 
   public setFlow(flow: FlowDirection): void {
     if (flow === this.flow) return;
-    this.reset(flow);
+    this.reset(flow, this.sector);
   }
 
-  public reset(flow: FlowDirection = this.flow): void {
+  public setSector(sector: ControlSector): void {
+    if (sector === this.sector) return;
+    this.reset(this.flow, sector);
+  }
+
+  public setDifficulty(difficulty: TrafficDifficulty): void {
+    if (difficulty === this.difficulty) return;
+    this.difficulty = difficulty;
+    const cfg = DIFFICULTY_CONFIG[difficulty];
+    const scaledMax = this.sector === 'FULL' ? cfg.spawnMaxSec * 0.75 : cfg.spawnMaxSec;
+    if (this.nextSpawnDelaySec > scaledMax) {
+      this.nextSpawnDelaySec = this.sampleSpawnDelaySec();
+    }
+    this.logRadio('ATC', undefined, `TRAFFIC PRESET SET TO ${difficulty}`);
+    this.emitImmediate();
+  }
+
+  public setAutoGate(enabled: boolean): void {
+    if (enabled === this.autoGate) return;
+    this.autoGate = enabled;
+    this.logRadio('ATC', undefined, `AUTO GATE ${enabled ? 'ENABLED' : 'DISABLED'}`);
+    if (enabled) {
+      for (const ac of this.aircraft) {
+        if (ac.role === 'ARR' && ac.phase === 'WAIT_GATE') {
+          this.assignGate(ac.id);
+        }
+      }
+    }
+    this.emitImmediate();
+  }
+
+  public reset(flow: FlowDirection = this.flow, sector: ControlSector = this.sector): void {
     this.flow = flow;
+    this.sector = sector;
     this.aircraft = [];
     this.selectedAircraftId = null;
     this.occupiedStandIds.clear();
@@ -132,6 +206,7 @@ export class GroundSimulationEngine {
     this.usedCallsigns.clear();
     this.radioLog = [];
     this.spawnTimerSec = 0;
+    this.nextSpawnDelaySec = this.sampleSpawnDelaySec();
     this.stats = {
       arrivalsCompleted: 0,
       departuresCompleted: 0,
@@ -141,17 +216,24 @@ export class GroundSimulationEngine {
       simTimeSec: 0,
     };
 
-    const cfg = FLOW_CONFIG[flow];
+    const cfg = getSectorRunways(flow, sector);
     this.logRadio(
       'ATC',
       undefined,
-      `RKSI GROUND ${flow} FLOW ACTIVE — ARR ${cfg.arrivalRunways.join('/')} · DEP ${cfg.departureRunways.join('/')}`
+      `RKSI GROUND [${sector}] ${flow} FLOW · ${this.difficulty} — ARR ${cfg.arrivalRunways.join('/')} · DEP ${cfg.departureRunways.join('/')}`
     );
 
-    // Spawn 1 initial arrival and 2 initial departures so gameplay begins immediately
-    this.spawnArrival();
-    this.spawnDeparture();
-    this.spawnDeparture();
+    // Spawn initial traffic sized for the active sector
+    if (sector === 'FULL') {
+      this.spawnArrival();
+      this.spawnArrival();
+      this.spawnDeparture();
+      this.spawnDeparture();
+    } else {
+      this.spawnArrival();
+      this.spawnDeparture();
+      this.spawnDeparture();
+    }
 
     if (this.aircraft.length > 0) {
       this.selectedAircraftId = this.aircraft[0].id;
@@ -171,6 +253,9 @@ export class GroundSimulationEngine {
   public getSnapshot(): GroundSnapshot {
     return {
       flow: this.flow,
+      sector: this.sector,
+      difficulty: this.difficulty,
+      autoGate: this.autoGate,
       speed: this.speed,
       aircraft: this.aircraft.map((ac) => ({
         id: ac.id,
@@ -192,6 +277,7 @@ export class GroundSimulationEngine {
         holdShortRunwayLabel: ac.holdShortRunwayLabel,
         clearedToCrossRunways: ac.clearedToCrossRunways,
         manualHold: ac.manualHold,
+        yieldingToTraffic: ac.yieldingToTraffic,
         conflictLevel: ac.conflictLevel,
         incursionActive: ac.incursionActive,
         statusBadge: ac.statusBadge,
@@ -245,6 +331,13 @@ export class GroundSimulationEngine {
     if (ac.incursionActive) return 'INCURSION';
     if (ac.manualHold && (ac.phase === 'TAXI_IN' || ac.phase === 'TAXI_OUT' || ac.phase === 'VACATING')) {
       return 'HOLD POS';
+    }
+    if (
+      ac.yieldingToTraffic &&
+      ac.speedMps < 1.2 &&
+      (ac.phase === 'TAXI_IN' || ac.phase === 'TAXI_OUT' || ac.phase === 'VACATING')
+    ) {
+      return 'YIELD';
     }
     switch (ac.phase) {
       case 'LANDING_ROLL':
@@ -386,7 +479,7 @@ export class GroundSimulationEngine {
   }
 
   public spawnArrival(): boolean {
-    const arrRunways = FLOW_CONFIG[this.flow].arrivalRunways;
+    const arrRunways = getSectorRunways(this.flow, this.sector).arrivalRunways;
     const freeRunways = arrRunways.filter((desig) => {
       const end = this.graph.runwayEnds.get(desig);
       if (!end) return false;
@@ -428,6 +521,7 @@ export class GroundSimulationEngine {
         // Already cleared/vacating its own landing runway so it doesn't stop on its own exit hold short
         clearedToCrossRunways: [end.runwayRef],
         manualHold: false,
+        yieldingToTraffic: false,
         conflictLevel: 'none',
         incursionActive: false,
         statusBadge: `LDG ${desig}`,
@@ -444,14 +538,16 @@ export class GroundSimulationEngine {
   }
 
   private pickUnoccupiedStands(): StandInfo[] {
-    return this.graph.stands.filter((s) => !this.occupiedStandIds.has(s.id));
+    return this.graph.stands.filter(
+      (s) => isStandInSector(s, this.sector) && !this.occupiedStandIds.has(s.id)
+    );
   }
 
   public spawnDeparture(): boolean {
     const emptyStands = this.pickUnoccupiedStands();
     if (emptyStands.length === 0) return false;
 
-    const depRunways = FLOW_CONFIG[this.flow].departureRunways;
+    const depRunways = getSectorRunways(this.flow, this.sector).departureRunways;
     // Prefer stands with a visible pushback edge (>= 15m) so pushback animation reads clearly
     const longPush = emptyStands
       .filter((s) => {
@@ -484,6 +580,13 @@ export class GroundSimulationEngine {
       }
       if (!reachable) continue;
 
+      const defaultDepRwy =
+        depRunways.length === 1
+          ? depRunways[0]
+          : airportCrossCoord(stand.x, stand.y) >= 0
+            ? depRunways[0]
+            : depRunways[1];
+
       const callsign = this.generateCallsign();
       this.occupiedStandIds.add(stand.id);
       const ac: InternalAircraft = {
@@ -496,7 +599,7 @@ export class GroundSimulationEngine {
         y: stand.y,
         headingDeg: stand.headingDeg,
         speedMps: 0,
-        assignedRunway: depRunways[0],
+        assignedRunway: defaultDepRwy,
         assignedStandId: stand.id,
         assignedStandRef: stand.ref,
         currentNodeId: stand.standNodeId,
@@ -504,6 +607,7 @@ export class GroundSimulationEngine {
         pathIndex: 0,
         clearedToCrossRunways: [],
         manualHold: false,
+        yieldingToTraffic: false,
         conflictLevel: 'none',
         incursionActive: false,
         statusBadge: 'REQ PUSH',
@@ -530,6 +634,7 @@ export class GroundSimulationEngine {
     if (standId) {
       const chosen = this.graph.standById.get(standId);
       if (!chosen) return false;
+      if (!isStandInSector(chosen, this.sector)) return false;
       if (this.occupiedStandIds.has(chosen.id) && chosen.id !== ac.assignedStandId) return false;
       candidates.push(chosen);
     } else {
@@ -749,12 +854,18 @@ export class GroundSimulationEngine {
     this.stats.simTimeSec += dt;
     this.spawnTimerSec += dt;
 
-    if (this.spawnTimerSec >= SPAWN_INTERVAL_SEC) {
+    if (this.spawnTimerSec >= this.nextSpawnDelaySec) {
       this.spawnTimerSec = 0;
+      this.nextSpawnDelaySec = this.sampleSpawnDelaySec();
+      const diffCfg = DIFFICULTY_CONFIG[this.difficulty];
+      const maxActive =
+        this.sector === 'FULL'
+          ? Math.round(diffCfg.maxActiveBase * 1.5)
+          : diffCfg.maxActiveBase;
       const activeCount = this.aircraft.filter(
         (a) => a.phase !== 'AIRBORNE' && a.phase !== 'PARKED'
       ).length;
-      if (activeCount < MAX_CONCURRENT_AIRCRAFT) {
+      if (activeCount < maxActive) {
         const arrCount = this.aircraft.filter((a) => a.role === 'ARR').length;
         const depCount = this.aircraft.filter((a) => a.role === 'DEP').length;
         if (arrCount <= depCount) {
@@ -837,10 +948,77 @@ export class GroundSimulationEngine {
     return dist;
   }
 
+  private applyTaxiwayFollowing(ac: InternalAircraft, baseMaxSpd: number): number {
+    const nextNode = this.graph.nodes[ac.pathNodeIds[ac.pathIndex + 1]];
+    const travelHdg = nextNode
+      ? headingFromVector(nextNode.x - ac.x, nextNode.y - ac.y)
+      : ac.headingDeg;
+
+    let minDist = Infinity;
+    let leaderSpeed = 0;
+
+    for (let i = 0; i < this.aircraft.length; i++) {
+      const other = this.aircraft[i];
+      if (other.id === ac.id) continue;
+      // Ignore airborne, parked, or runway-rolling traffic (incursions remain ATC responsibility)
+      if (
+        other.phase === 'AIRBORNE' ||
+        other.phase === 'PARKED' ||
+        other.phase === 'REQ_PUSHBACK' ||
+        other.phase === 'LANDING_ROLL' ||
+        other.phase === 'LINEUP_TAKEOFF'
+      ) {
+        continue;
+      }
+
+      const dx = other.x - ac.x;
+      const dy = other.y - ac.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist >= FOLLOW_DETECT_M || dist < 1) continue;
+
+      const bearing = headingFromVector(dx, dy);
+      if (Math.abs(normalizeAngleDiff(travelHdg, bearing)) > FOLLOW_CONE_DEG) continue;
+
+      const hdgDiff = Math.abs(normalizeAngleDiff(travelHdg, other.headingDeg));
+      const sameDir = hdgDiff <= FOLLOW_SAME_DIR_DEG;
+      const stationaryNonOpposite =
+        other.speedMps < 0.8 && hdgDiff <= FOLLOW_STATIONARY_MAX_DEG;
+      if (!sameDir && !stationaryNonOpposite) continue;
+
+      if (dist < minDist) {
+        minDist = dist;
+        leaderSpeed = other.speedMps;
+      }
+    }
+
+    if (!Number.isFinite(minDist)) {
+      ac.yieldingToTraffic = false;
+      return baseMaxSpd;
+    }
+
+    const stopThreshold = ac.yieldingToTraffic ? FOLLOW_RESUME_M : FOLLOW_STOP_M;
+    if (minDist <= stopThreshold) {
+      ac.yieldingToTraffic = true;
+      return 0;
+    }
+
+    const ratio = (minDist - FOLLOW_STOP_M) / (FOLLOW_DETECT_M - FOLLOW_STOP_M);
+    let capped = Math.min(baseMaxSpd, Math.max(0, ratio * baseMaxSpd));
+    if (minDist < 82) {
+      capped = Math.min(capped, leaderSpeed + 1.5);
+    }
+    ac.yieldingToTraffic = capped < baseMaxSpd * 0.55;
+    return capped;
+  }
+
   private computeTargetSpeed(ac: InternalAircraft): number {
-    if (ac.phase === 'PUSHBACK') return 3.5;
+    if (ac.phase === 'PUSHBACK') {
+      ac.yieldingToTraffic = false;
+      return 3.5;
+    }
 
     if (ac.phase === 'LANDING_ROLL') {
+      ac.yieldingToTraffic = false;
       // Smooth deceleration down to 14 m/s as approaching the exit node
       let distToExit = 0;
       let started = false;
@@ -860,10 +1038,12 @@ export class GroundSimulationEngine {
 
     if (ac.phase === 'VACATING') {
       const rem = this.remainingPathDistance(ac);
-      return Math.max(3.5, Math.min(13, 3 + Math.sqrt(rem * 1.2)));
+      const baseSpd = Math.max(3.5, Math.min(13, 3 + Math.sqrt(rem * 1.2)));
+      return this.applyTaxiwayFollowing(ac, baseSpd);
     }
 
     if (ac.phase === 'LINEUP_TAKEOFF') {
+      ac.yieldingToTraffic = false;
       const curNode = this.graph.nodes[ac.pathNodeIds[ac.pathIndex]];
       if (curNode?.kind === 'runway' || ac.onRunwayCenterline) {
         ac.onRunwayCenterline = true;
@@ -875,7 +1055,10 @@ export class GroundSimulationEngine {
     // TAXI_IN / TAXI_OUT
     const curNode = this.graph.nodes[ac.pathNodeIds[ac.pathIndex]];
     const nextNode = this.graph.nodes[ac.pathNodeIds[ac.pathIndex + 1]];
-    if (!curNode || !nextNode) return 0;
+    if (!curNode || !nextNode) {
+      ac.yieldingToTraffic = false;
+      return 0;
+    }
 
     let maxSpd = 11;
     if (curNode.kind === 'taxilane' || nextNode.kind === 'taxilane') maxSpd = 6.5;
@@ -893,7 +1076,7 @@ export class GroundSimulationEngine {
     // Slow smoothly when approaching destination
     const rem = this.remainingPathDistance(ac);
     if (rem < 45) maxSpd = Math.min(maxSpd, Math.max(3.5, 2.5 + rem * 0.18));
-    return maxSpd;
+    return this.applyTaxiwayFollowing(ac, maxSpd);
   }
 
   private advanceAlongPath(ac: InternalAircraft, dt: number): void {
@@ -1026,9 +1209,14 @@ export class GroundSimulationEngine {
 
     if (ac.phase === 'VACATING' || ac.phase === 'LANDING_ROLL') {
       ac.onRunwayCenterline = false;
+      ac.yieldingToTraffic = false;
       ac.phase = 'WAIT_GATE';
       this.logRadio('PILOT', ac.callsign, `VACATED RWY ${ac.assignedRunway}, REQ TAXI TO GATE`);
-      this.emitImmediate();
+      if (this.autoGate) {
+        this.assignGate(ac.id);
+      } else {
+        this.emitImmediate();
+      }
       return;
     }
 

@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { LOD, prepareAirportScene, renderRadarFrame } from '../engine/radarRenderer';
-import { renderGroundDynamicLayer, renderRoutingGraphOverlay } from '../render/groundRenderer';
+import {
+  renderGroundDynamicLayer,
+  renderRoutingGraphOverlay,
+  renderSectorDimmingOverlay,
+} from '../render/groundRenderer';
 import type { GroundSimulationEngine } from '../sim/groundEngine';
 import type {
   AirportData,
@@ -8,8 +12,9 @@ import type {
   CameraState,
   LayerVisibility,
   RadarReadout,
+  WorldBounds,
 } from '../types/airport';
-import type { GroundGraph } from '../types/ground';
+import { isStandInSector, type ControlSector, type GroundGraph } from '../types/ground';
 import { computeFitCamera, screenToWorld, worldToScreen } from '../utils/projection';
 
 interface RadarCanvasProps {
@@ -18,6 +23,8 @@ interface RadarCanvasProps {
   resetSignal: number;
   onReadoutChange: (readout: RadarReadout) => void;
   mode?: AppMode;
+  sector?: ControlSector;
+  sectorBounds?: WorldBounds | null;
   groundGraph?: GroundGraph | null;
   groundEngine?: GroundSimulationEngine | null;
   onGroundSnapshotTick?: () => void;
@@ -36,6 +43,8 @@ export function RadarCanvas({
   resetSignal,
   onReadoutChange,
   mode = 'VIEWER',
+  sector = 'FULL',
+  sectorBounds = null,
   groundGraph = null,
   groundEngine = null,
   onGroundSnapshotTick,
@@ -54,6 +63,8 @@ export function RadarCanvas({
   const cameraRef = useRef<CameraState>({ centerX: 0, centerY: 0, pixelsPerMeter: 0.1 });
   const layersRef = useRef<LayerVisibility>(layers);
   const modeRef = useRef<AppMode>(mode);
+  const sectorRef = useRef<ControlSector>(sector);
+  const sectorBoundsRef = useRef<WorldBounds | null>(sectorBounds);
   const groundGraphRef = useRef<GroundGraph | null>(groundGraph);
   const groundEngineRef = useRef<GroundSimulationEngine | null>(groundEngine);
   const onGroundTickRef = useRef(onGroundSnapshotTick);
@@ -79,6 +90,12 @@ export function RadarCanvas({
     modeRef.current = mode;
     staticDirtyRef.current = true;
   }, [mode]);
+
+  useEffect(() => {
+    sectorRef.current = sector;
+    sectorBoundsRef.current = sectorBounds;
+    staticDirtyRef.current = true;
+  }, [sector, sectorBounds]);
 
   useEffect(() => {
     groundGraphRef.current = groundGraph;
@@ -127,6 +144,10 @@ export function RadarCanvas({
       renderRoutingGraphOverlay(octx, groundGraphRef.current, cameraRef.current, width, height);
     }
 
+    if (modeRef.current === 'GROUND' && sectorRef.current !== 'FULL') {
+      renderSectorDimmingOverlay(octx, sectorRef.current, cameraRef.current, width, height);
+    }
+
     staticDirtyRef.current = false;
   }, [scene]);
 
@@ -167,9 +188,14 @@ export function RadarCanvas({
     const { width, height } = viewportRef.current;
     if (width <= 0 || height <= 0) return;
     animFocusRef.current = null;
-    const fitted = computeFitCamera(airport.meta.boundsMeters, width, height, 0.86);
+    const targetBounds =
+      modeRef.current === 'GROUND' && sectorBoundsRef.current
+        ? sectorBoundsRef.current
+        : airport.meta.boundsMeters;
+    const padding = modeRef.current === 'GROUND' && sectorRef.current !== 'FULL' ? 0.88 : 0.86;
+    const fitted = computeFitCamera(targetBounds, width, height, padding);
     cameraRef.current = fitted;
-    basePpmRef.current = fitted.pixelsPerMeter;
+    basePpmRef.current = computeFitCamera(airport.meta.boundsMeters, width, height, 0.86).pixelsPerMeter;
     staticDirtyRef.current = true;
     emitReadout();
     drawSingleFrame(performance.now());
@@ -180,6 +206,18 @@ export function RadarCanvas({
       fitView();
     }
   }, [resetSignal, fitView]);
+
+  // Auto-focus camera when entering GROUND mode or switching active control sector
+  const prevFitKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (!initializedRef.current) return;
+    const fitKey = mode === 'GROUND' ? `GROUND:${sector}` : 'VIEWER';
+    if (prevFitKeyRef.current === fitKey) return;
+    prevFitKeyRef.current = fitKey;
+    sectorRef.current = sector;
+    sectorBoundsRef.current = sectorBounds;
+    fitView();
+  }, [mode, sector, sectorBounds, fitView]);
 
   // Smooth camera focus when user clicks a Flight Strip
   useEffect(() => {
@@ -372,6 +410,7 @@ export function RadarCanvas({
         let closestStandId: string | null = null;
         let closestStandDist = 18;
         for (const stand of groundGraphRef.current.stands) {
+          if (!isStandInSector(stand, snap.sector)) continue;
           if (snap.occupiedStandIds.has(stand.id)) continue;
           const [px, py] = worldToScreen(stand.x, stand.y, cam, width, height);
           const d = Math.hypot(px - sx, py - sy);
