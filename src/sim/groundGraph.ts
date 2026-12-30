@@ -612,20 +612,52 @@ export function buildGroundGraph(airport: AirportData): GroundGraph {
       const farEnd = fromStart ? line.p1 : line.p0;
       const headingDeg = headingFromVector(farEnd[0] - threshold[0], farEnd[1] - threshold[1]);
 
-      const depHolds = holdShortNodeIds
+      const allEndCandidates = holdShortNodeIds
         .filter((id) => nodes[id].holdShortRunway === r.ref)
         .map((id) => {
           const p = proj(r.ref, nodes[id].x, nodes[id].y);
-          const distFromEnd = fromStart ? p.alongFrac : 1 - p.alongFrac;
-          return { id, distFromEnd, signedPerpM: p.signedPerpM };
-        })
-        .filter((h) => h.distFromEnd >= -0.04 && h.distFromEnd <= 0.22)
+          const alongM = p.alongFrac * line.lengthM;
+          const alongFromThreshM = fromStart ? alongM : line.lengthM - alongM;
+          return { id, alongFromThreshM, signedPerpM: p.signedPerpM };
+        });
+
+      const pickOutermostGroup = (
+        pool: Array<{ id: number; alongFromThreshM: number; signedPerpM: number }>,
+        slackM: number
+      ) => {
+        if (pool.length === 0) return [];
+        const minAlong = Math.min(...pool.map((h) => Math.max(0, h.alongFromThreshM)));
+        return pool.filter((h) => Math.max(0, h.alongFromThreshM) <= minAlong + slackM);
+      };
+
+      // Primary: outermost full-length threshold entry (0..250m from threshold end, -120m behind allowed)
+      const nearThresh = allEndCandidates.filter(
+        (h) => h.alongFromThreshM >= -120 && h.alongFromThreshM <= 250
+      );
+      const nearThreshTerm = nearThresh.filter((h) => h.signedPerpM > 0);
+
+      let selectedDepHolds = pickOutermostGroup(nearThreshTerm, 60);
+      if (selectedDepHolds.length === 0) {
+        selectedDepHolds = pickOutermostGroup(nearThresh, 60);
+      }
+      if (selectedDepHolds.length === 0) {
+        // Fallback for non-standard runway geometry: closest hold short(s) within first 25%
+        const quarter = allEndCandidates.filter(
+          (h) => h.alongFromThreshM >= -120 && h.alongFromThreshM <= line.lengthM * 0.25
+        );
+        const quarterTerm = quarter.filter((h) => h.signedPerpM > 0);
+        selectedDepHolds = pickOutermostGroup(
+          quarterTerm.length > 0 ? quarterTerm : quarter,
+          80
+        );
+      }
+
+      const depHolds = selectedDepHolds
         .sort((a, b) => {
-          // Prefer terminal side (signedPerpM > 0) first, then closest to threshold
           const aTerm = a.signedPerpM > 0 ? 0 : 1;
           const bTerm = b.signedPerpM > 0 ? 0 : 1;
           if (aTerm !== bTerm) return aTerm - bTerm;
-          return Math.abs(a.distFromEnd) - Math.abs(b.distFromEnd);
+          return Math.abs(a.alongFromThreshM) - Math.abs(b.alongFromThreshM);
         })
         .map((h) => h.id);
 

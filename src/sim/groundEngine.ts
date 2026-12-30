@@ -774,13 +774,19 @@ export class GroundSimulationEngine {
     const end = this.graph.runwayEnds.get(ac.assignedRunway);
     if (!end || end.orderedRunwayNodeIds.length < 2) return false;
 
-    // Connect from current Hold Short node to nearest runway centerline node near threshold
-    const entryCandidates = end.orderedRunwayNodeIds.slice(
-      0,
-      Math.max(3, Math.floor(end.orderedRunwayNodeIds.length * 0.25))
-    );
+    // Connect from the threshold-end Hold Short node to a runway centerline node near the threshold (full-length takeoff)
+    const thresholdEntries = end.orderedRunwayNodeIds.filter((nid) => {
+      const n = this.graph.nodes[nid];
+      const p = projectPointToRunway(this.graph, end.runwayRef, n.x, n.y);
+      const alongFromThreshM = end.fromStart ? p.alongM : end.lengthM - p.alongM;
+      return alongFromThreshM <= 260;
+    });
+    const entryCandidates =
+      thresholdEntries.length >= 2
+        ? thresholdEntries
+        : end.orderedRunwayNodeIds.slice(0, Math.min(5, end.orderedRunwayNodeIds.length));
     let bestConnector: number[] | null = null;
-    let bestEntryIdx = 0;
+    let bestEntryNodeId = entryCandidates[0];
     let bestDist = Infinity;
 
     for (let i = 0; i < entryCandidates.length; i++) {
@@ -796,12 +802,14 @@ export class GroundSimulationEngine {
       if (d < bestDist) {
         bestDist = d;
         bestConnector = path;
-        bestEntryIdx = i;
+        bestEntryNodeId = rwyNodeId;
       }
     }
     if (!bestConnector) return false;
 
-    const remainingRunway = end.orderedRunwayNodeIds.slice(bestEntryIdx + 1);
+    const fullEntryIdx = end.orderedRunwayNodeIds.indexOf(bestEntryNodeId);
+    const remainingRunway =
+      fullEntryIdx >= 0 ? end.orderedRunwayNodeIds.slice(fullEntryIdx + 1) : [];
     if (remainingRunway.length === 0) return false;
 
     ac.pathNodeIds = [...bestConnector, ...remainingRunway];
