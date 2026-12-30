@@ -1,4 +1,9 @@
-export type AirportRegion = 'KOREA' | 'JAPAN' | 'EUROPE' | 'NORTH_AMERICA';
+export type AirportRegion =
+  | 'KOREA'
+  | 'EAST ASIA'
+  | 'SE ASIA'
+  | 'EUROPE'
+  | 'NORTH AMERICA';
 
 export interface AirportBBox {
   south: number;
@@ -36,6 +41,18 @@ export interface StandAreaFilter {
   maxY?: number;
 }
 
+export interface SectorAxisConfig {
+  /** Compass heading (degrees true) of the spine dividing WEST vs EAST sectors */
+  spineHeadingDeg: number;
+  /** Offset along the East-pointing perpendicular axis where WEST/EAST divide (default 0) */
+  dividerCrossM?: number;
+  /** Overlap tolerance around dividerCrossM so shared central terminal stands belong to both */
+  standOverlapM?: number;
+  /** Optional outer bounds on the cross-axis for stand filtering */
+  minWestCrossM?: number;
+  maxEastCrossM?: number;
+}
+
 export interface AirportConfig {
   icao: string;
   name: string;
@@ -48,6 +65,7 @@ export interface AirportConfig {
   bbox: AirportBBox;
   supportsSector: boolean;
   defaultSector: 'EAST' | 'WEST' | 'FULL';
+  sectorAxis?: SectorAxisConfig;
   flows: AirportFlowConfig[];
   airlines: AirlinePoolEntry[];
   defaultAircraftTypes: string[];
@@ -55,19 +73,90 @@ export interface AirportConfig {
   terminalFocus?: [number, number];
 }
 
+export interface SectorAxisVectors {
+  alongX: number;
+  alongY: number;
+  crossX: number;
+  crossY: number;
+  dividerCrossM: number;
+  standOverlapM: number;
+  minWestCrossM?: number;
+  maxEastCrossM?: number;
+}
+
+export function getSectorAxisVectors(axis: SectorAxisConfig): SectorAxisVectors {
+  const rad = (axis.spineHeadingDeg * Math.PI) / 180;
+  const alongX = Math.sin(rad);
+  const alongY = Math.cos(rad);
+  // Perpendicular vector normalized to point generally EAST (crossX >= 0)
+  let crossX = Math.cos(rad);
+  let crossY = -Math.sin(rad);
+  if (crossX < 0) {
+    crossX = -crossX;
+    crossY = -crossY;
+  }
+  return {
+    alongX,
+    alongY,
+    crossX,
+    crossY,
+    dividerCrossM: axis.dividerCrossM ?? 0,
+    standOverlapM: axis.standOverlapM ?? 30,
+    minWestCrossM: axis.minWestCrossM,
+    maxEastCrossM: axis.maxEastCrossM,
+  };
+}
+
+export function projectSectorCross(
+  x: number,
+  y: number,
+  axis?: SectorAxisConfig
+): number {
+  if (!axis) return x;
+  const v = getSectorAxisVectors(axis);
+  return x * v.crossX + y * v.crossY;
+}
+
+export function isStandInConfigSector(
+  stand: { x: number; y: number },
+  sector: 'EAST' | 'WEST' | 'FULL',
+  config: AirportConfig
+): boolean {
+  if (!config.supportsSector || sector === 'FULL' || !config.sectorAxis) return true;
+  const v = getSectorAxisVectors(config.sectorAxis);
+  const c = stand.x * v.crossX + stand.y * v.crossY;
+  if (sector === 'EAST') {
+    if (c < v.dividerCrossM - v.standOverlapM) return false;
+    if (v.maxEastCrossM !== undefined && c > v.maxEastCrossM) return false;
+    return true;
+  }
+  // WEST
+  if (c > v.dividerCrossM + v.standOverlapM) return false;
+  if (v.minWestCrossM !== undefined && c < v.minWestCrossM) return false;
+  return true;
+}
+
 export const AIRPORTS: AirportConfig[] = [
+  // ===================== KOREA =====================
   {
     icao: 'RKSI',
     name: "Incheon Int'l",
     localName: '인천',
     region: 'KOREA',
-    badgeText: '4 RWY',
+    badgeText: 'SECTOR',
     dataFile: 'data/rksi.json',
     refLat: 37.4602,
     refLon: 126.4407,
     bbox: { south: 37.425, west: 126.395, north: 37.505, east: 126.495 },
     supportsSector: true,
     defaultSector: 'EAST',
+    sectorAxis: {
+      spineHeadingDeg: 145,
+      dividerCrossM: 0,
+      standOverlapM: 30,
+      minWestCrossM: -980,
+      maxEastCrossM: 1020,
+    },
     flows: [
       {
         id: 'SOUTH',
@@ -124,7 +213,6 @@ export const AIRPORTS: AirportConfig[] = [
       {
         id: 'RWY14',
         label: 'RWY 14',
-        // Verified after fetching rkss.json in Step 2 (outer arr, inner dep)
         arrivalRunways: ['14R'],
         departureRunways: ['14L'],
       },
@@ -206,7 +294,6 @@ export const AIRPORTS: AirportConfig[] = [
       {
         id: 'RWY18',
         label: 'RWY 18',
-        // Verified after fetching rkpk.json in Step 2
         arrivalRunways: ['18R'],
         departureRunways: ['18L'],
       },
@@ -232,6 +319,241 @@ export const AIRPORTS: AirportConfig[] = [
     defaultAircraftTypes: ['A321', 'B738', 'A320', 'B739'],
     standFilter: { minX: 400, maxX: 1200, minY: -1200, maxY: -50 },
     terminalFocus: [870, -910],
+  },
+
+  // ===================== EAST ASIA =====================
+  {
+    icao: 'RJTT',
+    name: 'Tokyo Haneda',
+    localName: '도쿄 하네다',
+    region: 'EAST ASIA',
+    badgeText: 'SECTOR',
+    dataFile: 'data/rjtt.json',
+    refLat: 35.5494,
+    refLon: 139.7798,
+    bbox: { south: 35.525, west: 139.75, north: 35.572, east: 139.815 },
+    supportsSector: true,
+    defaultSector: 'EAST',
+    sectorAxis: {
+      spineHeadingDeg: 150,
+      dividerCrossM: 600,
+      standOverlapM: 40,
+      minWestCrossM: -1800,
+      maxEastCrossM: 1800,
+    },
+    flows: [
+      {
+        id: 'NORTH',
+        label: 'NORTH',
+        arrivalRunways: ['34L', '34R'],
+        departureRunways: ['34L', '05'],
+        sectorRunways: {
+          WEST: { arrivalRunways: ['34L'], departureRunways: ['34L'] },
+          EAST: { arrivalRunways: ['34R'], departureRunways: ['05'] },
+        },
+      },
+      {
+        id: 'SOUTH',
+        label: 'SOUTH',
+        arrivalRunways: ['22', '23'],
+        departureRunways: ['16R', '16L'],
+        sectorRunways: {
+          WEST: { arrivalRunways: ['22'], departureRunways: ['16R'] },
+          EAST: { arrivalRunways: ['23'], departureRunways: ['16L'] },
+        },
+      },
+    ],
+    airlines: [
+      { code: 'ANA', weight: 4 },
+      { code: 'JAL', weight: 4 },
+      { code: 'SKY', weight: 2 },
+      { code: 'ADO', weight: 2 },
+      { code: 'SNJ', weight: 1 },
+      { code: 'SFJ', weight: 1 },
+      { code: 'KAL', weight: 1 },
+      { code: 'AAR', weight: 1 },
+      { code: 'DAL', weight: 1 },
+      { code: 'UAL', weight: 1 },
+      { code: 'BAW', weight: 1 },
+    ],
+    defaultAircraftTypes: ['B77W', 'A359', 'B788', 'B763', 'A321', 'B738'],
+  },
+  {
+    icao: 'RJBB',
+    name: 'Osaka Kansai',
+    localName: '오사카 간사이',
+    region: 'EAST ASIA',
+    badgeText: '2 RWY',
+    dataFile: 'data/rjbb.json',
+    refLat: 34.4347,
+    refLon: 135.2441,
+    bbox: { south: 34.41, west: 135.205, north: 34.46, east: 135.275 },
+    supportsSector: false,
+    defaultSector: 'FULL',
+    flows: [
+      {
+        id: 'RWY06',
+        label: 'RWY 06',
+        arrivalRunways: ['06L'],
+        departureRunways: ['06R'],
+      },
+      {
+        id: 'RWY24',
+        label: 'RWY 24',
+        arrivalRunways: ['24R'],
+        departureRunways: ['24L'],
+      },
+    ],
+    airlines: [
+      { code: 'APJ', weight: 3 },
+      { code: 'ANA', weight: 3 },
+      { code: 'JAL', weight: 3 },
+      { code: 'KAL', weight: 2 },
+      { code: 'AAR', weight: 2 },
+      { code: 'JJA', weight: 2 },
+      { code: 'JNA', weight: 1 },
+      { code: 'CPA', weight: 1 },
+      { code: 'EVA', weight: 1 },
+      { code: 'SIA', weight: 1 },
+    ],
+    defaultAircraftTypes: ['A321', 'A320', 'B738', 'B788', 'A359'],
+  },
+  {
+    icao: 'RJAA',
+    name: 'Tokyo Narita',
+    localName: '도쿄 나리타',
+    region: 'EAST ASIA',
+    badgeText: '2 RWY',
+    dataFile: 'data/rjaa.json',
+    refLat: 35.772,
+    refLon: 140.3929,
+    bbox: { south: 35.745, west: 140.365, north: 35.805, east: 140.42 },
+    supportsSector: false,
+    defaultSector: 'FULL',
+    flows: [
+      {
+        id: 'SOUTH',
+        label: 'SOUTH',
+        arrivalRunways: ['16L'],
+        departureRunways: ['16R'],
+      },
+      {
+        id: 'NORTH',
+        label: 'NORTH',
+        arrivalRunways: ['34R'],
+        departureRunways: ['34L'],
+      },
+    ],
+    airlines: [
+      { code: 'ANA', weight: 3 },
+      { code: 'JAL', weight: 3 },
+      { code: 'ZIP', weight: 2 },
+      { code: 'JJP', weight: 2 },
+      { code: 'APJ', weight: 2 },
+      { code: 'UAL', weight: 1 },
+      { code: 'DAL', weight: 1 },
+      { code: 'KAL', weight: 1 },
+      { code: 'CPA', weight: 1 },
+      { code: 'SIA', weight: 1 },
+    ],
+    defaultAircraftTypes: ['B77W', 'B789', 'A359', 'A321', 'B738'],
+  },
+  {
+    icao: 'RCTP',
+    name: 'Taipei Taoyuan',
+    localName: '타이베이 타오위안',
+    region: 'EAST ASIA',
+    badgeText: '2 RWY',
+    dataFile: 'data/rctp.json',
+    refLat: 25.0797,
+    refLon: 121.2342,
+    bbox: { south: 25.06, west: 121.205, north: 25.098, east: 121.26 },
+    supportsSector: false,
+    defaultSector: 'FULL',
+    flows: [
+      {
+        id: 'RWY05',
+        label: 'RWY 05',
+        arrivalRunways: ['05L'],
+        departureRunways: ['05R'],
+      },
+      {
+        id: 'RWY23',
+        label: 'RWY 23',
+        arrivalRunways: ['23R'],
+        departureRunways: ['23L'],
+      },
+    ],
+    airlines: [
+      { code: 'CAL', weight: 4 },
+      { code: 'EVA', weight: 4 },
+      { code: 'SJX', weight: 2 },
+      { code: 'TTW', weight: 2 },
+      { code: 'CPA', weight: 1 },
+      { code: 'KAL', weight: 1 },
+      { code: 'AAR', weight: 1 },
+      { code: 'ANA', weight: 1 },
+      { code: 'JAL', weight: 1 },
+      { code: 'SIA', weight: 1 },
+    ],
+    defaultAircraftTypes: ['A359', 'B77W', 'B789', 'A333', 'A321'],
+  },
+
+  // ===================== SE ASIA =====================
+  {
+    icao: 'WSSS',
+    name: 'Singapore Changi',
+    localName: '싱가포르 창이',
+    region: 'SE ASIA',
+    badgeText: 'SECTOR',
+    dataFile: 'data/wsss.json',
+    refLat: 1.3644,
+    refLon: 103.9915,
+    bbox: { south: 1.325, west: 103.97, north: 1.39, east: 104.02 },
+    supportsSector: true,
+    defaultSector: 'WEST',
+    sectorAxis: {
+      spineHeadingDeg: 23,
+      dividerCrossM: 120,
+      standOverlapM: 60,
+      minWestCrossM: -1100,
+      maxEastCrossM: 1000,
+    },
+    flows: [
+      {
+        id: 'RWY02',
+        label: 'RWY 02',
+        arrivalRunways: ['02L', '02C'],
+        departureRunways: ['02L', '02C'],
+        sectorRunways: {
+          WEST: { arrivalRunways: ['02L'], departureRunways: ['02L'] },
+          EAST: { arrivalRunways: ['02C'], departureRunways: ['02C'] },
+        },
+      },
+      {
+        id: 'RWY20',
+        label: 'RWY 20',
+        arrivalRunways: ['20R', '20C'],
+        departureRunways: ['20R', '20C'],
+        sectorRunways: {
+          WEST: { arrivalRunways: ['20R'], departureRunways: ['20R'] },
+          EAST: { arrivalRunways: ['20C'], departureRunways: ['20C'] },
+        },
+      },
+    ],
+    airlines: [
+      { code: 'SIA', weight: 5 },
+      { code: 'TGW', weight: 3 },
+      { code: 'QFA', weight: 2 },
+      { code: 'BAW', weight: 1 },
+      { code: 'CPA', weight: 2 },
+      { code: 'KAL', weight: 1 },
+      { code: 'ANA', weight: 1 },
+      { code: 'UAE', weight: 1 },
+      { code: 'QTR', weight: 1 },
+      { code: 'MAS', weight: 2 },
+    ],
+    defaultAircraftTypes: ['A359', 'B77W', 'B78X', 'A388', 'A321', 'B738'],
   },
 ];
 

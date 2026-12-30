@@ -78,6 +78,7 @@ function formatCompactMeters(v: number | null): string {
 export function App() {
   const [selectedIcao, setSelectedIcao] = useState<string>('RKSI');
   const [airportMenuOpen, setAirportMenuOpen] = useState(false);
+  const [airportSearch, setAirportSearch] = useState('');
   const [airport, setAirport] = useState<AirportData | null>(null);
   const [groundGraph, setGroundGraph] = useState<GroundGraph | null>(null);
   const [loadingIcao, setLoadingIcao] = useState<string | null>(null);
@@ -94,6 +95,7 @@ export function App() {
   const focusSeqRef = useRef(1);
   const layersWrapRef = useRef<HTMLDivElement | null>(null);
   const airportWrapRef = useRef<HTMLDivElement | null>(null);
+  const airportSearchRef = useRef<HTMLInputElement | null>(null);
   const airportCacheRef = useRef<Map<string, AirportData>>(new Map());
   const graphCacheRef = useRef<Map<string, GroundGraph>>(new Map());
 
@@ -114,14 +116,27 @@ export function App() {
   );
 
   const airportsByRegion = useMemo(() => {
+    const q = airportSearch.trim().toLowerCase();
     const groups = new Map<AirportRegion, AirportConfig[]>();
     for (const a of AIRPORTS) {
+      if (q) {
+        const hay = `${a.icao} ${a.localName} ${a.name} ${a.region} ${a.badgeText}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
       const list = groups.get(a.region);
       if (list) list.push(a);
       else groups.set(a.region, [a]);
     }
     return Array.from(groups.entries());
-  }, []);
+  }, [airportSearch]);
+
+  useEffect(() => {
+    if (airportMenuOpen) {
+      setTimeout(() => airportSearchRef.current?.focus(), 0);
+    } else {
+      setAirportSearch('');
+    }
+  }, [airportMenuOpen]);
 
   // Close popovers on outside click or Escape
   useEffect(() => {
@@ -342,7 +357,12 @@ export function App() {
     ) {
       return null;
     }
-    return computeSectorBounds(groundGraph, airport.meta.boundsMeters, activeSector);
+    return computeSectorBounds(
+      groundGraph,
+      airport.meta.boundsMeters,
+      activeSector,
+      airportConfig
+    );
   }, [mode, airportConfig, groundGraph, airport, activeSector]);
 
   return (
@@ -366,29 +386,47 @@ export function App() {
 
             {airportMenuOpen && (
               <div className="airport-popover" role="menu" aria-label="Select Airport">
-                {airportsByRegion.map(([region, list]) => (
-                  <div key={region} className="ap-group">
-                    <div className="ap-region">{region}</div>
-                    {list.map((a) => {
-                      const active = a.icao === selectedIcao;
-                      return (
-                        <button
-                          key={a.icao}
-                          type="button"
-                          role="menuitem"
-                          className={`ap-item ${active ? 'is-active' : ''}`}
-                          onClick={() => handleSelectAirport(a.icao)}
-                        >
-                          <span className="ap-icao">{a.icao}</span>
-                          <span className="ap-name">{a.localName}</span>
-                          <span className={`ap-badge ${a.badgeText === 'MIXED' ? 'is-mixed' : ''}`}>
-                            {a.badgeText}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                ))}
+                <input
+                  ref={airportSearchRef}
+                  type="text"
+                  className="ap-search"
+                  placeholder="Search ICAO, city, region..."
+                  value={airportSearch}
+                  onChange={(e) => setAirportSearch(e.target.value)}
+                  aria-label="Search airports"
+                />
+                <div className="ap-list">
+                  {airportsByRegion.length === 0 && (
+                    <div className="ap-empty">No matching airports</div>
+                  )}
+                  {airportsByRegion.map(([region, list]) => (
+                    <div key={region} className="ap-group">
+                      <div className="ap-region">{region}</div>
+                      {list.map((a) => {
+                        const active = a.icao === selectedIcao;
+                        const badgeCls =
+                          a.badgeText === 'MIXED'
+                            ? 'is-mixed'
+                            : a.badgeText === 'SECTOR'
+                              ? 'is-sector'
+                              : '';
+                        return (
+                          <button
+                            key={a.icao}
+                            type="button"
+                            role="menuitem"
+                            className={`ap-item ${active ? 'is-active' : ''}`}
+                            onClick={() => handleSelectAirport(a.icao)}
+                          >
+                            <span className="ap-icao">{a.icao}</span>
+                            <span className="ap-name">{a.localName}</span>
+                            <span className={`ap-badge ${badgeCls}`}>{a.badgeText}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
           </div>
@@ -542,6 +580,7 @@ export function App() {
           {airport && (
             <RadarCanvas
               airport={airport}
+              airportConfig={airportConfig}
               layers={layers}
               resetSignal={resetSignal}
               onReadoutChange={setReadout}

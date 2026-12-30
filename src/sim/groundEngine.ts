@@ -1,12 +1,12 @@
 import {
   getActiveFlowRunways,
+  isStandInConfigSector,
+  projectSectorCross,
   type AirlinePoolEntry,
   type AirportConfig,
 } from '../config/airports';
 import {
   DIFFICULTY_CONFIG,
-  airportCrossCoord,
-  isStandInSector,
   type Aircraft,
   type ControlSector,
   type FlowDirection,
@@ -426,7 +426,7 @@ export class GroundSimulationEngine {
       const n = this.graph.nodes[nid];
       const p = projectPointToRunway(this.graph, end.runwayRef, n.x, n.y);
       const fracFromThreshold = end.fromStart ? p.alongFrac : 1 - p.alongFrac;
-      if (fracFromThreshold < 0.42 || fracFromThreshold > 0.85) continue;
+      if (fracFromThreshold < 0.42 || fracFromThreshold > 0.99) continue;
 
       for (const e of this.graph.adj[nid]) {
         const nbId = e.from === nid ? e.to : e.from;
@@ -584,7 +584,7 @@ export class GroundSimulationEngine {
   private pickUnoccupiedStands(): StandInfo[] {
     return this.graph.stands.filter(
       (s) =>
-        (!this.config.supportsSector || isStandInSector(s, this.sector)) &&
+        isStandInConfigSector(s, this.sector, this.config) &&
         !this.occupiedStandIds.has(s.id)
     );
   }
@@ -626,12 +626,13 @@ export class GroundSimulationEngine {
       }
       if (!reachable) continue;
 
+      const divider = this.config.sectorAxis?.dividerCrossM ?? 0;
       const defaultDepRwy =
         depRunways.length === 1
           ? depRunways[0]
-          : airportCrossCoord(stand.x, stand.y) >= 0
-            ? depRunways[0]
-            : depRunways[1];
+          : projectSectorCross(stand.x, stand.y, this.config.sectorAxis) >= divider
+            ? depRunways[1] ?? depRunways[0]
+            : depRunways[0];
 
       const airline = this.pickAirlineEntry();
       const callsign = this.generateCallsign(airline.code);
@@ -681,7 +682,7 @@ export class GroundSimulationEngine {
     if (standId) {
       const chosen = this.graph.standById.get(standId);
       if (!chosen) return false;
-      if (this.config.supportsSector && !isStandInSector(chosen, this.sector)) return false;
+      if (!isStandInConfigSector(chosen, this.sector, this.config)) return false;
       if (this.occupiedStandIds.has(chosen.id) && chosen.id !== ac.assignedStandId) return false;
       candidates.push(chosen);
     } else {

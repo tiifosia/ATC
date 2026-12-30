@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { isStandInConfigSector, type AirportConfig } from '../config/airports';
 import { LOD, prepareAirportScene, renderRadarFrame } from '../engine/radarRenderer';
 import {
   renderGroundDynamicLayer,
@@ -14,11 +15,12 @@ import type {
   RadarReadout,
   WorldBounds,
 } from '../types/airport';
-import { isStandInSector, type ControlSector, type GroundGraph } from '../types/ground';
+import type { ControlSector, GroundGraph } from '../types/ground';
 import { computeFitCamera, screenToWorld, worldToScreen } from '../utils/projection';
 
 interface RadarCanvasProps {
   airport: AirportData;
+  airportConfig?: AirportConfig;
   layers: LayerVisibility;
   resetSignal: number;
   onReadoutChange: (readout: RadarReadout) => void;
@@ -39,6 +41,7 @@ const CLICK_DRAG_THRESHOLD_PX = 5;
 
 export function RadarCanvas({
   airport,
+  airportConfig,
   layers,
   resetSignal,
   onReadoutChange,
@@ -65,6 +68,7 @@ export function RadarCanvas({
   const modeRef = useRef<AppMode>(mode);
   const sectorRef = useRef<ControlSector>(sector);
   const sectorBoundsRef = useRef<WorldBounds | null>(sectorBounds);
+  const airportConfigRef = useRef<AirportConfig | undefined>(airportConfig);
   const groundGraphRef = useRef<GroundGraph | null>(groundGraph);
   const groundEngineRef = useRef<GroundSimulationEngine | null>(groundEngine);
   const onGroundTickRef = useRef(onGroundSnapshotTick);
@@ -94,8 +98,9 @@ export function RadarCanvas({
   useEffect(() => {
     sectorRef.current = sector;
     sectorBoundsRef.current = sectorBounds;
+    airportConfigRef.current = airportConfig;
     staticDirtyRef.current = true;
-  }, [sector, sectorBounds]);
+  }, [sector, sectorBounds, airportConfig]);
 
   useEffect(() => {
     groundGraphRef.current = groundGraph;
@@ -144,8 +149,15 @@ export function RadarCanvas({
       renderRoutingGraphOverlay(octx, groundGraphRef.current, cameraRef.current, width, height);
     }
 
-    if (modeRef.current === 'GROUND' && sectorRef.current !== 'FULL') {
-      renderSectorDimmingOverlay(octx, sectorRef.current, cameraRef.current, width, height);
+    if (modeRef.current === 'GROUND' && sectorRef.current !== 'FULL' && airportConfigRef.current) {
+      renderSectorDimmingOverlay(
+        octx,
+        sectorRef.current,
+        airportConfigRef.current,
+        cameraRef.current,
+        width,
+        height
+      );
     }
 
     staticDirtyRef.current = false;
@@ -170,7 +182,16 @@ export function RadarCanvas({
       if (modeRef.current === 'GROUND' && groundGraphRef.current && groundEngineRef.current) {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         const snap = groundEngineRef.current.getSnapshot();
-        renderGroundDynamicLayer(ctx, groundGraphRef.current, snap, cameraRef.current, width, height, nowMs);
+        renderGroundDynamicLayer(
+          ctx,
+          groundGraphRef.current,
+          snap,
+          cameraRef.current,
+          width,
+          height,
+          nowMs,
+          airportConfigRef.current
+        );
       }
     },
     [renderStaticIfNeeded]
@@ -410,7 +431,12 @@ export function RadarCanvas({
         let closestStandId: string | null = null;
         let closestStandDist = 18;
         for (const stand of groundGraphRef.current.stands) {
-          if (snap.supportsSector && !isStandInSector(stand, snap.sector)) continue;
+          if (
+            airportConfigRef.current &&
+            !isStandInConfigSector(stand, snap.sector, airportConfigRef.current)
+          ) {
+            continue;
+          }
           if (snap.occupiedStandIds.has(stand.id)) continue;
           const [px, py] = worldToScreen(stand.x, stand.y, cam, width, height);
           const d = Math.hypot(px - sx, py - sy);

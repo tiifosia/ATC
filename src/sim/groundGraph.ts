@@ -1,8 +1,11 @@
-import type { AirportConfig, StandAreaFilter } from '../config/airports';
+import {
+  getActiveFlowRunways,
+  isStandInConfigSector,
+  type AirportConfig,
+  type StandAreaFilter,
+} from '../config/airports';
 import type { AirportData, Point2D, WorldBounds } from '../types/airport';
 import {
-  getSectorRunways,
-  isStandInSector,
   type ControlSector,
   type GraphEdge,
   type GraphNode,
@@ -11,6 +14,15 @@ import {
   type RunwayLineInfo,
   type StandInfo,
 } from '../types/ground';
+
+function canonicalRunwayKey(ref: string): string {
+  const parts = ref
+    .split(/[/\-–—\s]+/)
+    .map((s) => s.trim().toUpperCase())
+    .filter(Boolean)
+    .sort();
+  return parts.join('/');
+}
 
 const SNAP_M = 3.5;
 const SEG_CELL_M = 100;
@@ -191,16 +203,28 @@ class MinHeap {
 
 export function buildGroundGraph(airport: AirportData, config?: AirportConfig): GroundGraph {
   // 1. Collect raw segments from runways, taxiways, and taxilanes
+  // Normalize split collinear OSM runway ways (e.g. RJTT 16R/34L) to one canonical ref
+  const runwayRefByKey = new Map<string, string>();
+  const normalizedRunways = airport.runways.map((r) => {
+    const key = canonicalRunwayKey(r.ref);
+    let canonRef = runwayRefByKey.get(key);
+    if (!canonRef) {
+      canonRef = r.ref;
+      runwayRefByKey.set(key, canonRef);
+    }
+    return { ...r, canonRef };
+  });
+
   const segs: RawSegment[] = [];
-  for (const r of airport.runways) {
+  for (const r of normalizedRunways) {
     for (let i = 0; i < r.points.length - 1; i++) {
       segs.push({
         a: r.points[i],
         b: r.points[i + 1],
         kind: 'runway',
-        ref: r.ref,
-        runwayRef: r.ref,
-        polyId: `rwy:${r.id}`,
+        ref: r.canonRef,
+        runwayRef: r.canonRef,
+        polyId: `rwy:${r.canonRef}`,
       });
     }
   }
@@ -465,28 +489,75 @@ export function buildGroundGraph(airport: AirportData, config?: AirportConfig): 
     addEdge(u, v, re.kind, re.ref, re.runwayRef);
   }
 
-  // 5. Runway centerline geometry (normal oriented toward airport terminal center)
+  // 5. Runway centerline geometry (merge split collinear ways with same canonical ref,
+  //    normal oriented toward airport terminal center)
   const [termX, termY] = resolveTerminalCenter(airport, config);
   const runwayLines = new Map<string, RunwayLineInfo>();
-  for (const r of airport.runways) {
+  const mergedRunwayMeta = new Map<
+    string,
+    { ref: string; p0: Point2D; p1: Point2D; startLabel?: string; endLabel?: string }
+  >();
+
+  const runwayGroups = new Map<string, typeof normalizedRunways>();
+  for (const r of normalizedRunways) {
     if (r.points.length < 2) continue;
-    const p0 = r.points[0];
-    const p1 = r.points[r.points.length - 1];
-    const dx = p1[0] - p0[0];
-    const dy = p1[1] - p0[1];
+    const list = runwayGroups.get(r.canonRef);
+    if (list) list.push(r);
+    else runwayGroups.set(r.canonRef, [r]);
+  }
+
+  for (const [canonRef, group] of runwayGroups.entries()) {
+    const primary = [...group].sort((a, b) => b.lengthM - a.lengthM)[0];
+    const base0 = primary.points[0];
+    const base1 = primary.points[primary.points.length - 1];
+    const bdx = base1[0] - base0[0];
+    const bdy = base1[1] - base0[1];
+    const blen = Math.hypot(bdx, bdy);
+    if (blen < 10) continue;
+    const bux = bdx / blen;
+    const buy = bdy / blen;
+
+    // Pick extreme projected endpoints across all split segments of this runway
+    let minProj = Infinity;
+    let maxProj = -Infinity;
+    let pMin: Point2D = base0;
+    let pMax: Point2D = base1;
+    for (const seg of group) {
+      for (const pt of [seg.points[0], seg.points[seg.points.length - 1]]) {
+        const projVal = (pt[0] - base0[0]) * bux + (pt[1] - base0[1]) * buy;
+        if (projVal < minProj) {
+          minProj = projVal;
+          pMin = pt;
+        }
+        if (projVal > maxProj) {
+          maxProj = projVal;
+          pMax = pt;
+        }
+      }
+    }
+
+    const dx = pMax[0] - pMin[0];
+    const dy = pMax[1] - pMin[1];
     const lengthM = Math.hypot(dx, dy);
     if (lengthM < 10) continue;
     const ux = dx / lengthM;
     const uy = dy / lengthM;
     let nx = -uy;
     let ny = ux;
-    const midX = (p0[0] + p1[0]) * 0.5;
-    const midY = (p0[1] + p1[1]) * 0.5;
+    const midX = (pMin[0] + pMax[0]) * 0.5;
+    const midY = (pMin[1] + pMax[1]) * 0.5;
     if ((termX - midX) * nx + (termY - midY) * ny < 0) {
       nx = -nx;
       ny = -ny;
     }
-    runwayLines.set(r.ref, { ref: r.ref, p0, p1, lengthM, ux, uy, nx, ny });
+    runwayLines.set(canonRef, { ref: canonRef, p0: pMin, p1: pMax, lengthM, ux, uy, nx, ny });
+    mergedRunwayMeta.set(canonRef, {
+      ref: canonRef,
+      p0: pMin,
+      p1: pMax,
+      startLabel: primary.startLabel,
+      endLabel: primary.endLabel,
+    });
   }
 
   // Helper to project onto runwayLines while graph is under construction
@@ -540,8 +611,7 @@ export function buildGroundGraph(airport: AirportData, config?: AirportConfig): 
   }
   const splitJobs: SplitJob[] = [];
 
-  for (const r of airport.runways) {
-    const ref = r.ref;
+  for (const ref of mergedRunwayMeta.keys()) {
     if (!runwayLines.has(ref)) continue;
 
     // Check snapshot of current edges length
@@ -624,9 +694,9 @@ export function buildGroundGraph(airport: AirportData, config?: AirportConfig): 
 
   const holdShortNodeIds = Array.from(holdShortSet);
 
-  // 7. Build RunwayEndInfo for both ends of each runway
+  // 7. Build RunwayEndInfo for both ends of each merged runway
   const runwayEnds = new Map<string, RunwayEndInfo>();
-  for (const r of airport.runways) {
+  for (const r of mergedRunwayMeta.values()) {
     const line = runwayLines.get(r.ref);
     if (!line) continue;
 
@@ -951,12 +1021,17 @@ export function findGroundPath(
 export function computeSectorBounds(
   graph: GroundGraph,
   airportBounds: WorldBounds,
-  sector: ControlSector
+  sector: ControlSector,
+  config?: AirportConfig
 ): WorldBounds {
-  if (sector === 'FULL') return airportBounds;
+  if (sector === 'FULL' || !config || !config.supportsSector) return airportBounds;
 
-  const { arrivalRunways, departureRunways } = getSectorRunways('SOUTH', sector);
-  const targetDesigs = [...arrivalRunways, ...departureRunways];
+  const targetDesigSet = new Set<string>();
+  for (const f of config.flows) {
+    const rwys = getActiveFlowRunways(config, f.id, sector);
+    rwys.arrivalRunways.forEach((d) => targetDesigSet.add(d));
+    rwys.departureRunways.forEach((d) => targetDesigSet.add(d));
+  }
 
   let minX = Infinity;
   let maxX = -Infinity;
@@ -969,7 +1044,7 @@ export function computeSectorBounds(
     if (y > maxY) maxY = y;
   };
 
-  for (const desig of targetDesigs) {
+  for (const desig of targetDesigSet) {
     const end = graph.runwayEnds.get(desig);
     if (!end) continue;
     include(end.threshold[0], end.threshold[1]);
@@ -977,7 +1052,7 @@ export function computeSectorBounds(
   }
 
   for (const s of graph.stands) {
-    if (isStandInSector(s, sector)) {
+    if (isStandInConfigSector(s, sector, config)) {
       include(s.x, s.y);
     }
   }

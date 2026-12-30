@@ -428,13 +428,32 @@ function processElements(config, elements) {
   };
 }
 
+async function isExistingValid(filePath) {
+  try {
+    const raw = await fs.readFile(filePath, 'utf-8');
+    const parsed = JSON.parse(raw);
+    return (
+      Array.isArray(parsed.runways) &&
+      parsed.runways.length > 0 &&
+      Array.isArray(parsed.taxiways) &&
+      parsed.taxiways.length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function main() {
-  const args = process.argv.slice(2).map((s) => s.trim().toUpperCase()).filter(Boolean);
+  const rawArgs = process.argv.slice(2).map((s) => s.trim()).filter(Boolean);
+  const force = rawArgs.includes('--force');
+  const icaoArgs = rawArgs
+    .filter((a) => a !== '--force')
+    .map((s) => s.toUpperCase());
   const targets =
-    args.length > 0 ? AIRPORTS.filter((a) => args.includes(a.icao)) : AIRPORTS;
+    icaoArgs.length > 0 ? AIRPORTS.filter((a) => icaoArgs.includes(a.icao)) : AIRPORTS;
 
   if (targets.length === 0) {
-    console.error(`[fetch-airports] No matching airports for args: ${args.join(', ')}`);
+    console.error(`[fetch-airports] No matching airports for args: ${icaoArgs.join(', ')}`);
     process.exit(1);
   }
 
@@ -442,6 +461,13 @@ async function main() {
 
   for (let i = 0; i < targets.length; i++) {
     const config = targets[i];
+    const outPath = path.join(DATA_DIR, `${config.icao.toLowerCase()}.json`);
+
+    if (!force && (await isExistingValid(outPath))) {
+      console.log(`[fetch-airports] ${config.icao}: valid file exists, skipping (use --force to re-fetch)`);
+      continue;
+    }
+
     const query = buildOverpassQuery(config.bbox);
     const raw = await fetchOverpass(config.icao, query);
     const data = processElements(config, raw.elements);
@@ -456,13 +482,12 @@ async function main() {
       throw new Error(`${config.icao}: Validation failed (empty runways or taxiways)`);
     }
 
-    const outPath = path.join(DATA_DIR, `${config.icao.toLowerCase()}.json`);
     await fs.writeFile(outPath, JSON.stringify(data), 'utf-8');
     const stat = await fs.stat(outPath);
     console.log(`[fetch-airports] Saved ${outPath} (${(stat.size / 1024).toFixed(1)} KB)`);
 
     if (i < targets.length - 1) {
-      await new Promise((r) => setTimeout(r, 2000));
+      await new Promise((r) => setTimeout(r, 3500));
     }
   }
 }

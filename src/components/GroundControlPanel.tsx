@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { getActiveFlowRunways, type AirportConfig } from '../config/airports';
 import {
-  airportCrossCoord,
-  type Aircraft,
-  type GroundSnapshot,
-} from '../types/ground';
+  getActiveFlowRunways,
+  projectSectorCross,
+  type AirportConfig,
+} from '../config/airports';
+import type { Aircraft, GroundSnapshot } from '../types/ground';
 
 interface GroundControlPanelProps {
   airportConfig: AirportConfig;
@@ -105,12 +105,13 @@ export function GroundControlPanel({
       return { label: 'PUSHBACK', tone: 'dep', run: () => onPushback(ac.id) };
     }
     if (ac.role === 'DEP' && ac.phase === 'WAIT_TAXI_OUT') {
+      const divider = airportConfig.sectorAxis?.dividerCrossM ?? 0;
       const bestDep =
         depRunways.length === 1
           ? depRunways[0]
-          : airportCrossCoord(ac.x, ac.y) >= 0
-            ? depRunways[0]
-            : depRunways[1];
+          : projectSectorCross(ac.x, ac.y, airportConfig.sectorAxis) >= divider
+            ? depRunways[1] ?? depRunways[0]
+            : depRunways[0];
       return {
         label: `TAXI ${bestDep}`,
         tone: 'dep',

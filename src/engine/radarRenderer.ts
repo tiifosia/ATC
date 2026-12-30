@@ -106,7 +106,11 @@ function shortTerminalLabel(poly: AirportPolygon): string | undefined {
   if (!raw) return undefined;
   if (raw.includes('terminal 1') || raw.includes('제1여객')) return 'T1';
   if (raw.includes('terminal 2') || raw.includes('제2여객')) return 'T2';
+  if (raw.includes('terminal 3') || raw.includes('제3여객')) return 'T3';
+  if (raw.includes('terminal 4') || raw.includes('제4여객')) return 'T4';
+  if (raw.includes('terminal 5')) return 'T5';
   if (raw.includes('concourse') || raw.includes('탑승동')) return 'CONCOURSE';
+  if (raw.includes('satellite')) return 'SAT';
   if (raw.includes('cargo') || raw.includes('화물')) return 'CARGO';
   if (raw.includes('domestic') || raw.includes('국내선')) return 'DOM';
   if (raw.includes('international') || raw.includes('국제선')) return 'INTL';

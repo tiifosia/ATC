@@ -1,14 +1,14 @@
-import type { CameraState, WorldBounds } from '../types/airport';
 import {
-  RKSI_ALONG_X,
-  RKSI_ALONG_Y,
-  RKSI_CROSS_X,
-  RKSI_CROSS_Y,
-  isStandInSector,
-  type Aircraft,
-  type ControlSector,
-  type GroundGraph,
-  type GroundSnapshot,
+  getSectorAxisVectors,
+  isStandInConfigSector,
+  type AirportConfig,
+} from '../config/airports';
+import type { CameraState, WorldBounds } from '../types/airport';
+import type {
+  Aircraft,
+  ControlSector,
+  GroundGraph,
+  GroundSnapshot,
 } from '../types/ground';
 import { screenToWorld, worldToScreen } from '../utils/projection';
 
@@ -187,24 +187,28 @@ export function renderRoutingGraphOverlay(
 }
 
 /**
- * Dim the inactive half of RKSI when operating in EAST or WEST solo sector mode.
+ * Dim the inactive half of a hub airport (RKSI, RJTT, WSSS) when operating in EAST or WEST sector mode.
  */
 export function renderSectorDimmingOverlay(
   ctx: CanvasRenderingContext2D,
   sector: ControlSector,
+  airportConfig: AirportConfig,
   camera: CameraState,
   width: number,
   height: number
 ): void {
-  if (sector === 'FULL') return;
+  if (!airportConfig.supportsSector || sector === 'FULL' || !airportConfig.sectorAxis) return;
 
-  const boundaryCross = sector === 'EAST' ? -80 : 80;
-  const farCross = sector === 'EAST' ? -14000 : 14000;
-  const spanAlong = 14000;
+  const axis = getSectorAxisVectors(airportConfig.sectorAxis);
+  const boundaryCross =
+    sector === 'EAST' ? axis.dividerCrossM - 60 : axis.dividerCrossM + 60;
+  const farCross =
+    sector === 'EAST' ? axis.dividerCrossM - 16000 : axis.dividerCrossM + 16000;
+  const spanAlong = 16000;
 
   const toWorld = (cross: number, along: number): [number, number] => [
-    cross * RKSI_CROSS_X + along * RKSI_ALONG_X,
-    cross * RKSI_CROSS_Y + along * RKSI_ALONG_Y,
+    cross * axis.crossX + along * axis.alongX,
+    cross * axis.crossY + along * axis.alongY,
   ];
 
   const corners: Array<[number, number]> = [
@@ -260,7 +264,8 @@ export function renderGroundDynamicLayer(
   camera: CameraState,
   width: number,
   height: number,
-  nowMs: number
+  nowMs: number,
+  airportConfig?: AirportConfig
 ): void {
   const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.008);
   const view = getViewBounds(camera, width, height, 60);
@@ -285,7 +290,7 @@ export function renderGroundDynamicLayer(
     ctx.textBaseline = 'bottom';
 
     for (const stand of graph.stands) {
-      if (snapshot.supportsSector && !isStandInSector(stand, snapshot.sector)) continue;
+      if (airportConfig && !isStandInConfigSector(stand, snapshot.sector, airportConfig)) continue;
       if (snapshot.occupiedStandIds.has(stand.id)) continue;
       if (stand.x < view.minX || stand.x > view.maxX || stand.y < view.minY || stand.y > view.maxY) {
         continue;
