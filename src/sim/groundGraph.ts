@@ -1,0 +1,834 @@
+import type { AirportData, Point2D } from '../types/airport';
+import type {
+  GraphEdge,
+  GraphNode,
+  GroundGraph,
+  RunwayEndInfo,
+  RunwayLineInfo,
+  StandInfo,
+} from '../types/ground';
+
+const SNAP_M = 3.5;
+const SEG_CELL_M = 100;
+const NODE_CELL_M = 4;
+const HOLD_SHORT_TARGET_M = 60;
+const HOLD_SHORT_STRADDLE_M = 52;
+const HOLD_SHORT_MAX_M = 75;
+const STAND_SNAP_MAX_M = 80;
+const STAND_RUNWAY_CLEAR_M = 80;
+
+type RawEdgeKind = 'taxiway' | 'taxilane' | 'runway';
+
+interface RawSegment {
+  a: Point2D;
+  b: Point2D;
+  kind: RawEdgeKind;
+  ref?: string;
+  runwayRef?: string;
+  polyId: string;
+}
+
+interface RawNode {
+  x: number;
+  y: number;
+  kind: 'taxiway' | 'taxilane' | 'runway';
+  runwayRef?: string;
+}
+
+interface RawEdge {
+  from: number;
+  to: number;
+  kind: RawEdgeKind;
+  ref?: string;
+  runwayRef?: string;
+}
+
+export interface PathOptions {
+  avoidRunwayRefs?: Set<string>;
+  forbidIntermediateStands?: boolean;
+}
+
+export function headingFromVector(dx: number, dy: number): number {
+  return ((Math.atan2(dx, dy) * 180) / Math.PI + 360) % 360;
+}
+
+export function projectPointToRunway(
+  graph: GroundGraph,
+  runwayRef: string,
+  x: number,
+  y: number
+): { alongM: number; alongFrac: number; signedPerpM: number; absPerpM: number } {
+  const line = graph.runwayLines.get(runwayRef);
+  if (!line) {
+    return { alongM: 0, alongFrac: 0, signedPerpM: Infinity, absPerpM: Infinity };
+  }
+  const rx = x - line.p0[0];
+  const ry = y - line.p0[1];
+  const alongM = rx * line.ux + ry * line.uy;
+  const signedPerpM = rx * line.nx + ry * line.ny;
+  return {
+    alongM,
+    alongFrac: line.lengthM > 0 ? alongM / line.lengthM : 0,
+    signedPerpM,
+    absPerpM: Math.abs(signedPerpM),
+  };
+}
+
+function segmentIntersection(
+  a1: Point2D,
+  a2: Point2D,
+  b1: Point2D,
+  b2: Point2D
+): { t: number; u: number } | null {
+  const dx1 = a2[0] - a1[0];
+  const dy1 = a2[1] - a1[1];
+  const dx2 = b2[0] - b1[0];
+  const dy2 = b2[1] - b1[1];
+  const denom = dx1 * dy2 - dy1 * dx2;
+  if (Math.abs(denom) < 1e-9) return null;
+  const bx = b1[0] - a1[0];
+  const by = b1[1] - a1[1];
+  const t = (bx * dy2 - by * dx2) / denom;
+  const u = (bx * dy1 - by * dx1) / denom;
+  if (t > 0.001 && t < 0.999 && u > 0.001 && u < 0.999) {
+    return { t, u };
+  }
+  return null;
+}
+
+function edgeKindPriority(kind: RawEdgeKind): number {
+  if (kind === 'runway') return 3;
+  if (kind === 'taxiway') return 2;
+  return 1;
+}
+
+class MinHeap {
+  private ids: number[] = [];
+  private fs: number[] = [];
+
+  get size(): number {
+    return this.ids.length;
+  }
+
+  push(id: number, f: number): void {
+    this.ids.push(id);
+    this.fs.push(f);
+    let idx = this.ids.length - 1;
+    while (idx > 0) {
+      const parent = (idx - 1) >> 1;
+      if (this.fs[parent] <= this.fs[idx]) break;
+      this.swap(idx, parent);
+      idx = parent;
+    }
+  }
+
+  pop(): number {
+    const top = this.ids[0];
+    const lastId = this.ids.pop()!;
+    const lastF = this.fs.pop()!;
+    if (this.ids.length > 0) {
+      this.ids[0] = lastId;
+      this.fs[0] = lastF;
+      let idx = 0;
+      const len = this.ids.length;
+      while (true) {
+        const left = (idx << 1) + 1;
+        const right = left + 1;
+        let smallest = idx;
+        if (left < len && this.fs[left] < this.fs[smallest]) smallest = left;
+        if (right < len && this.fs[right] < this.fs[smallest]) smallest = right;
+        if (smallest === idx) break;
+        this.swap(idx, smallest);
+        idx = smallest;
+      }
+    }
+    return top;
+  }
+
+  private swap(i: number, j: number): void {
+    const ti = this.ids[i];
+    this.ids[i] = this.ids[j];
+    this.ids[j] = ti;
+    const tf = this.fs[i];
+    this.fs[i] = this.fs[j];
+    this.fs[j] = tf;
+  }
+}
+
+export function buildGroundGraph(airport: AirportData): GroundGraph {
+  // 1. Collect raw segments from runways, taxiways, and taxilanes
+  const segs: RawSegment[] = [];
+  for (const r of airport.runways) {
+    for (let i = 0; i < r.points.length - 1; i++) {
+      segs.push({
+        a: r.points[i],
+        b: r.points[i + 1],
+        kind: 'runway',
+        ref: r.ref,
+        runwayRef: r.ref,
+        polyId: `rwy:${r.id}`,
+      });
+    }
+  }
+  for (const t of airport.taxiways) {
+    for (let i = 0; i < t.points.length - 1; i++) {
+      segs.push({
+        a: t.points[i],
+        b: t.points[i + 1],
+        kind: t.kind,
+        ref: t.ref,
+        polyId: `twy:${t.id}`,
+      });
+    }
+  }
+
+  // 2. Spatial hash for X-intersections and T-junction splits
+  const splits: number[][] = segs.map(() => [0, 1]);
+  const sGrid = new Map<string, number[]>();
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    const minX = Math.floor(Math.min(s.a[0], s.b[0]) / SEG_CELL_M);
+    const maxX = Math.floor(Math.max(s.a[0], s.b[0]) / SEG_CELL_M);
+    const minY = Math.floor(Math.min(s.a[1], s.b[1]) / SEG_CELL_M);
+    const maxY = Math.floor(Math.max(s.a[1], s.b[1]) / SEG_CELL_M);
+    for (let cx = minX; cx <= maxX; cx++) {
+      for (let cy = minY; cy <= maxY; cy++) {
+        const key = `${cx}:${cy}`;
+        let bucket = sGrid.get(key);
+        if (!bucket) {
+          bucket = [];
+          sGrid.set(key, bucket);
+        }
+        bucket.push(i);
+      }
+    }
+  }
+
+  // X-intersections (skip same polyline to avoid self-splitting noise)
+  const checkedPairs = new Set<string>();
+  for (const bucket of sGrid.values()) {
+    for (let bi = 0; bi < bucket.length; bi++) {
+      const i = bucket[bi];
+      const si = segs[i];
+      for (let bj = bi + 1; bj < bucket.length; bj++) {
+        const j = bucket[bj];
+        const sj = segs[j];
+        if (si.polyId === sj.polyId) continue;
+        const pairKey = i < j ? `${i}:${j}` : `${j}:${i}`;
+        if (checkedPairs.has(pairKey)) continue;
+        checkedPairs.add(pairKey);
+
+        const hit = segmentIntersection(si.a, si.b, sj.a, sj.b);
+        if (hit) {
+          splits[i].push(hit.t);
+          splits[j].push(hit.u);
+        }
+      }
+    }
+  }
+
+  // T-junctions: endpoint of one segment within SNAP_M of interior of another polyline's segment
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    for (let ep = 0; ep < 2; ep++) {
+      const p = ep === 0 ? s.a : s.b;
+      const cx = Math.floor(p[0] / SEG_CELL_M);
+      const cy = Math.floor(p[1] / SEG_CELL_M);
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const bucket = sGrid.get(`${cx + dx}:${cy + dy}`);
+          if (!bucket) continue;
+          for (let k = 0; k < bucket.length; k++) {
+            const j = bucket[k];
+            if (i === j) continue;
+            const o = segs[j];
+            if (o.polyId === s.polyId) continue;
+            const ox = o.b[0] - o.a[0];
+            const oy = o.b[1] - o.a[1];
+            const len2 = ox * ox + oy * oy;
+            if (len2 < 1e-6) continue;
+            const u = ((p[0] - o.a[0]) * ox + (p[1] - o.a[1]) * oy) / len2;
+            if (u > 0.01 && u < 0.99) {
+              const px = o.a[0] + u * ox;
+              const py = o.a[1] + u * oy;
+              if (Math.hypot(p[0] - px, p[1] - py) <= SNAP_M) {
+                splits[j].push(u);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Build snapped nodes and deduplicated edges
+  const rawNodes: RawNode[] = [];
+  const nGrid = new Map<string, number[]>();
+
+  const getOrCreateNode = (
+    x: number,
+    y: number,
+    kind: RawEdgeKind,
+    runwayRef?: string
+  ): number => {
+    const cx = Math.floor(x / NODE_CELL_M);
+    const cy = Math.floor(y / NODE_CELL_M);
+    let bestId = -1;
+    let bestDist = SNAP_M;
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        const bucket = nGrid.get(`${cx + dx}:${cy + dy}`);
+        if (!bucket) continue;
+        for (let k = 0; k < bucket.length; k++) {
+          const id = bucket[k];
+          const n = rawNodes[id];
+          const d = Math.hypot(n.x - x, n.y - y);
+          if (d <= bestDist) {
+            bestDist = d;
+            bestId = id;
+          }
+        }
+      }
+    }
+    if (bestId !== -1) {
+      const existing = rawNodes[bestId];
+      if (edgeKindPriority(kind) > edgeKindPriority(existing.kind)) {
+        existing.kind = kind;
+      }
+      if (kind === 'runway' && runwayRef && !existing.runwayRef) {
+        existing.runwayRef = runwayRef;
+      }
+      return bestId;
+    }
+    const id = rawNodes.length;
+    rawNodes.push({ x, y, kind, runwayRef: kind === 'runway' ? runwayRef : undefined });
+    const key = `${cx}:${cy}`;
+    let bucket = nGrid.get(key);
+    if (!bucket) {
+      bucket = [];
+      nGrid.set(key, bucket);
+    }
+    bucket.push(id);
+    return id;
+  };
+
+  const edgeMap = new Map<string, RawEdge>();
+  const rawAdj: number[][] = [];
+  const ensureAdj = (id: number) => {
+    while (rawAdj.length <= id) rawAdj.push([]);
+  };
+
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    const ts = splits[i].sort((a, b) => a - b);
+    const dedup: number[] = [ts[0]];
+    for (let k = 1; k < ts.length; k++) {
+      if (ts[k] - dedup[dedup.length - 1] > 1e-4) dedup.push(ts[k]);
+    }
+    for (let k = 0; k < dedup.length - 1; k++) {
+      const t0 = dedup[k];
+      const t1 = dedup[k + 1];
+      const x0 = s.a[0] + t0 * (s.b[0] - s.a[0]);
+      const y0 = s.a[1] + t0 * (s.b[1] - s.a[1]);
+      const x1 = s.a[0] + t1 * (s.b[0] - s.a[0]);
+      const y1 = s.a[1] + t1 * (s.b[1] - s.a[1]);
+      const u = getOrCreateNode(x0, y0, s.kind, s.runwayRef);
+      const v = getOrCreateNode(x1, y1, s.kind, s.runwayRef);
+      if (u === v) continue;
+      ensureAdj(u);
+      ensureAdj(v);
+      const key = u < v ? `${u}:${v}` : `${v}:${u}`;
+      const existing = edgeMap.get(key);
+      if (existing) {
+        if (edgeKindPriority(s.kind) > edgeKindPriority(existing.kind)) {
+          existing.kind = s.kind;
+          existing.runwayRef = s.runwayRef;
+          existing.ref = s.ref || existing.ref;
+        } else if (!existing.ref && s.ref) {
+          existing.ref = s.ref;
+        }
+      } else {
+        edgeMap.set(key, {
+          from: u,
+          to: v,
+          kind: s.kind,
+          ref: s.ref,
+          runwayRef: s.runwayRef,
+        });
+        rawAdj[u].push(v);
+        rawAdj[v].push(u);
+      }
+    }
+  }
+
+  // 4. Filter to Largest Connected Component (LCC)
+  const visited = new Int32Array(rawNodes.length).fill(-1);
+  let bestCompId = 0;
+  let bestCompSize = 0;
+  let compId = 0;
+  for (let i = 0; i < rawNodes.length; i++) {
+    if (visited[i] !== -1) continue;
+    const queue = [i];
+    visited[i] = compId;
+    let size = 0;
+    while (queue.length > 0) {
+      const cur = queue.pop()!;
+      size++;
+      const nbs = rawAdj[cur];
+      if (!nbs) continue;
+      for (let k = 0; k < nbs.length; k++) {
+        const nb = nbs[k];
+        if (visited[nb] === -1) {
+          visited[nb] = compId;
+          queue.push(nb);
+        }
+      }
+    }
+    if (size > bestCompSize) {
+      bestCompSize = size;
+      bestCompId = compId;
+    }
+    compId++;
+  }
+
+  const remap = new Int32Array(rawNodes.length).fill(-1);
+  const nodes: GraphNode[] = [];
+  for (let i = 0; i < rawNodes.length; i++) {
+    if (visited[i] !== bestCompId) continue;
+    const rn = rawNodes[i];
+    const nid = nodes.length;
+    remap[i] = nid;
+    nodes.push({
+      id: nid,
+      x: rn.x,
+      y: rn.y,
+      kind: rn.kind,
+      runwayRef: rn.runwayRef,
+    });
+  }
+
+  const edges: GraphEdge[] = [];
+  const adj: GraphEdge[][] = nodes.map(() => []);
+  const addEdge = (
+    from: number,
+    to: number,
+    kind: GraphEdge['kind'],
+    ref?: string,
+    runwayRef?: string
+  ): GraphEdge => {
+    const length = Math.hypot(nodes[to].x - nodes[from].x, nodes[to].y - nodes[from].y);
+    const edge: GraphEdge = { id: edges.length, from, to, length, kind, ref, runwayRef };
+    edges.push(edge);
+    adj[from].push(edge);
+    adj[to].push(edge);
+    return edge;
+  };
+
+  for (const re of edgeMap.values()) {
+    const u = remap[re.from];
+    const v = remap[re.to];
+    if (u === -1 || v === -1) continue;
+    addEdge(u, v, re.kind, re.ref, re.runwayRef);
+  }
+
+  // 5. Runway centerline geometry (normal oriented toward terminal center (0, 0))
+  const runwayLines = new Map<string, RunwayLineInfo>();
+  for (const r of airport.runways) {
+    if (r.points.length < 2) continue;
+    const p0 = r.points[0];
+    const p1 = r.points[r.points.length - 1];
+    const dx = p1[0] - p0[0];
+    const dy = p1[1] - p0[1];
+    const lengthM = Math.hypot(dx, dy);
+    if (lengthM < 10) continue;
+    const ux = dx / lengthM;
+    const uy = dy / lengthM;
+    let nx = -uy;
+    let ny = ux;
+    const midX = (p0[0] + p1[0]) * 0.5;
+    const midY = (p0[1] + p1[1]) * 0.5;
+    if (-midX * nx + -midY * ny < 0) {
+      nx = -nx;
+      ny = -ny;
+    }
+    runwayLines.set(r.ref, { ref: r.ref, p0, p1, lengthM, ux, uy, nx, ny });
+  }
+
+  // Helper to project onto runwayLines while graph is under construction
+  const proj = (ref: string, x: number, y: number) => {
+    const line = runwayLines.get(ref)!;
+    const rx = x - line.p0[0];
+    const ry = y - line.p0[1];
+    const alongM = rx * line.ux + ry * line.uy;
+    const signedPerpM = rx * line.nx + ry * line.ny;
+    return { alongFrac: alongM / line.lengthM, signedPerpM, absPerpM: Math.abs(signedPerpM) };
+  };
+
+  // Helper: bounded BFS checking if a non-runway node actually connects to runway `ref`
+  const connectsToRunway = (startNodeId: number, ref: string): boolean => {
+    const seen = new Set<number>([startNodeId]);
+    const queue: Array<{ id: number; depth: number }> = [{ id: startNodeId, depth: 0 }];
+    while (queue.length > 0) {
+      const { id, depth } = queue.shift()!;
+      const n = nodes[id];
+      if (n.kind === 'runway' && n.runwayRef === ref) return true;
+      if (depth >= 5) continue;
+      for (const e of adj[id]) {
+        const nbId = e.from === id ? e.to : e.from;
+        if (seen.has(nbId)) continue;
+        const nb = nodes[nbId];
+        if (nb.kind === 'runway' && nb.runwayRef === ref) return true;
+        if (nb.kind === 'runway') continue;
+        if (proj(ref, nb.x, nb.y).absPerpM < 55) {
+          seen.add(nbId);
+          queue.push({ id: nbId, depth: depth + 1 });
+        }
+      }
+    }
+    return false;
+  };
+
+  // 6. Hold Short splitting & tagging at ~60m outside each runway centerline
+  const holdShortSet = new Set<number>();
+  const edgesToRemove = new Set<number>();
+  interface SplitJob {
+    edge: GraphEdge;
+    innerId: number;
+    outerId: number;
+    t: number;
+    x: number;
+    y: number;
+    runwayRef: string;
+  }
+  const splitJobs: SplitJob[] = [];
+
+  for (const r of airport.runways) {
+    const ref = r.ref;
+    if (!runwayLines.has(ref)) continue;
+
+    // Check snapshot of current edges length
+    for (let ei = 0; ei < edges.length; ei++) {
+      const e = edges[ei];
+      if (edgesToRemove.has(e.id) || e.kind === 'runway' || e.kind === 'stand') continue;
+      const nu = nodes[e.from];
+      const nv = nodes[e.to];
+      const pu = proj(ref, nu.x, nu.y);
+      const pv = proj(ref, nv.x, nv.y);
+
+      if (
+        (pu.alongFrac < -0.03 && pv.alongFrac < -0.03) ||
+        (pu.alongFrac > 1.03 && pv.alongFrac > 1.03)
+      ) {
+        continue;
+      }
+
+      const uCloser = pu.absPerpM <= pv.absPerpM;
+      const innerP = uCloser ? pu : pv;
+      const outerP = uCloser ? pv : pu;
+      const innerId = uCloser ? nu.id : nv.id;
+      const outerId = uCloser ? nv.id : nu.id;
+
+      if (innerP.absPerpM >= HOLD_SHORT_STRADDLE_M || outerP.absPerpM < HOLD_SHORT_STRADDLE_M) {
+        continue;
+      }
+      if (innerP.alongFrac < -0.03 || innerP.alongFrac > 1.03) continue;
+
+      // Verify this branch actually feeds into the runway centerline (not an unrelated parallel lane)
+      if (!connectsToRunway(innerId, ref)) continue;
+
+      if (outerP.absPerpM >= HOLD_SHORT_STRADDLE_M && outerP.absPerpM <= HOLD_SHORT_MAX_M) {
+        if (!nodes[outerId].holdShortRunway) {
+          nodes[outerId].holdShortRunway = ref;
+          holdShortSet.add(outerId);
+        }
+      } else {
+        const denom = outerP.absPerpM - innerP.absPerpM;
+        const t =
+          denom > 1e-4
+            ? Math.max(0.08, Math.min(0.92, (HOLD_SHORT_TARGET_M - innerP.absPerpM) / denom))
+            : 0.5;
+        const ni = nodes[innerId];
+        const no = nodes[outerId];
+        edgesToRemove.add(e.id);
+        splitJobs.push({
+          edge: e,
+          innerId,
+          outerId,
+          t,
+          x: ni.x + (no.x - ni.x) * t,
+          y: ni.y + (no.y - ni.y) * t,
+          runwayRef: ref,
+        });
+      }
+    }
+  }
+
+  // Apply Hold Short edge splits cleanly
+  if (edgesToRemove.size > 0) {
+    for (let i = 0; i < adj.length; i++) {
+      adj[i] = adj[i].filter((e) => !edgesToRemove.has(e.id));
+    }
+    for (const job of splitJobs) {
+      const hsId = nodes.length;
+      nodes.push({
+        id: hsId,
+        x: job.x,
+        y: job.y,
+        kind: job.edge.kind === 'taxilane' ? 'taxilane' : 'taxiway',
+        holdShortRunway: job.runwayRef,
+      });
+      adj.push([]);
+      holdShortSet.add(hsId);
+      addEdge(job.innerId, hsId, job.edge.kind, job.edge.ref, job.edge.runwayRef);
+      addEdge(hsId, job.outerId, job.edge.kind, job.edge.ref, job.edge.runwayRef);
+    }
+  }
+
+  const holdShortNodeIds = Array.from(holdShortSet);
+
+  // 7. Build RunwayEndInfo for both ends of each runway
+  const runwayEnds = new Map<string, RunwayEndInfo>();
+  for (const r of airport.runways) {
+    const line = runwayLines.get(r.ref);
+    if (!line) continue;
+
+    const rwyNodes: Array<{ id: number; alongFrac: number }> = [];
+    for (const n of nodes) {
+      if (n.kind === 'runway' && n.runwayRef === r.ref) {
+        const p = proj(r.ref, n.x, n.y);
+        rwyNodes.push({ id: n.id, alongFrac: p.alongFrac });
+      }
+    }
+    rwyNodes.sort((a, b) => a.alongFrac - b.alongFrac);
+    const orderedAsc = rwyNodes.map((item) => item.id);
+    const orderedDesc = [...orderedAsc].reverse();
+
+    const makeEnd = (designator: string | undefined, fromStart: boolean) => {
+      if (!designator) return;
+      const threshold = fromStart ? line.p0 : line.p1;
+      const farEnd = fromStart ? line.p1 : line.p0;
+      const headingDeg = headingFromVector(farEnd[0] - threshold[0], farEnd[1] - threshold[1]);
+
+      const depHolds = holdShortNodeIds
+        .filter((id) => nodes[id].holdShortRunway === r.ref)
+        .map((id) => {
+          const p = proj(r.ref, nodes[id].x, nodes[id].y);
+          const distFromEnd = fromStart ? p.alongFrac : 1 - p.alongFrac;
+          return { id, distFromEnd, signedPerpM: p.signedPerpM };
+        })
+        .filter((h) => h.distFromEnd >= -0.04 && h.distFromEnd <= 0.22)
+        .sort((a, b) => {
+          // Prefer terminal side (signedPerpM > 0) first, then closest to threshold
+          const aTerm = a.signedPerpM > 0 ? 0 : 1;
+          const bTerm = b.signedPerpM > 0 ? 0 : 1;
+          if (aTerm !== bTerm) return aTerm - bTerm;
+          return Math.abs(a.distFromEnd) - Math.abs(b.distFromEnd);
+        })
+        .map((h) => h.id);
+
+      runwayEnds.set(designator, {
+        runwayRef: r.ref,
+        designator,
+        fromStart,
+        threshold,
+        farEnd,
+        headingDeg,
+        lengthM: line.lengthM,
+        orderedRunwayNodeIds: fromStart ? orderedAsc : orderedDesc,
+        departureHoldNodeIds: depHolds,
+      });
+    };
+
+    makeEnd(r.startLabel, true);
+    makeEnd(r.endLabel, false);
+  }
+
+  // 8. Stand / Gate snapping to non-runway, non-hold-short LCC nodes
+  const candidateNodes: GraphNode[] = [];
+  const allRunwayRefs = Array.from(runwayLines.keys());
+  for (const n of nodes) {
+    if (n.kind === 'runway' || n.kind === 'stand' || n.holdShortRunway) continue;
+    let clear = true;
+    for (const rRef of allRunwayRefs) {
+      const p = proj(rRef, n.x, n.y);
+      if (p.alongFrac >= -0.04 && p.alongFrac <= 1.04 && p.absPerpM < STAND_RUNWAY_CLEAR_M) {
+        clear = false;
+        break;
+      }
+    }
+    if (clear) candidateNodes.push(n);
+  }
+
+  const stands: StandInfo[] = [];
+  const standById = new Map<string, StandInfo>();
+  const seenStandRefs = new Map<string, Point2D[]>();
+
+  const isDuplicateStandRef = (ref: string, x: number, y: number, minDist: number): boolean => {
+    const pts = seenStandRefs.get(ref);
+    if (!pts) return false;
+    for (const [px, py] of pts) {
+      if (Math.hypot(x - px, y - py) < minDist) return true;
+    }
+    return false;
+  };
+
+  const sortedParkings = [
+    ...airport.parkings.filter((p) => p.kind === 'parking_position' && p.ref),
+    ...airport.parkings.filter((p) => p.kind === 'gate' && p.ref),
+  ];
+
+  for (const spot of sortedParkings) {
+    const ref = spot.ref!.trim();
+    if (!ref) continue;
+    const dedupDist = spot.kind === 'parking_position' ? 25 : 40;
+    if (isDuplicateStandRef(ref, spot.x, spot.y, dedupDist)) continue;
+
+    // Also make sure stand itself is clear of all runways
+    let spotClear = true;
+    for (const rRef of allRunwayRefs) {
+      const p = proj(rRef, spot.x, spot.y);
+      if (p.alongFrac >= -0.04 && p.alongFrac <= 1.04 && p.absPerpM < STAND_RUNWAY_CLEAR_M) {
+        spotClear = false;
+        break;
+      }
+    }
+    if (!spotClear) continue;
+
+    let bestNode: GraphNode | null = null;
+    let bestDist = STAND_SNAP_MAX_M;
+    for (let i = 0; i < candidateNodes.length; i++) {
+      const cn = candidateNodes[i];
+      const d = Math.hypot(cn.x - spot.x, cn.y - spot.y);
+      if (d < bestDist) {
+        bestDist = d;
+        bestNode = cn;
+      }
+    }
+    if (!bestNode) continue;
+
+    const standNodeId = nodes.length;
+    nodes.push({
+      id: standNodeId,
+      x: spot.x,
+      y: spot.y,
+      kind: 'stand',
+      standId: spot.id,
+    });
+    adj.push([]);
+    addEdge(standNodeId, bestNode.id, 'stand', ref);
+
+    const headingDeg =
+      spot.heading !== undefined
+        ? spot.heading
+        : headingFromVector(spot.x - bestNode.x, spot.y - bestNode.y);
+
+    const info: StandInfo = {
+      id: spot.id,
+      ref,
+      kind: spot.kind,
+      x: spot.x,
+      y: spot.y,
+      headingDeg,
+      standNodeId,
+      taxiNodeId: bestNode.id,
+    };
+    stands.push(info);
+    standById.set(info.id, info);
+
+    const pts = seenStandRefs.get(ref);
+    if (pts) pts.push([spot.x, spot.y]);
+    else seenStandRefs.set(ref, [[spot.x, spot.y]]);
+  }
+
+  return {
+    nodes,
+    edges,
+    adj,
+    stands,
+    standById,
+    runwayEnds,
+    runwayLines,
+    holdShortNodeIds,
+  };
+}
+
+/**
+ * A* shortest path on the ground routing graph.
+ * Penalizes runway centerlines heavily so aircraft route along taxiways and cross runways perpendicularly.
+ */
+export function findGroundPath(
+  graph: GroundGraph,
+  startNodeId: number,
+  goalNodeId: number,
+  options: PathOptions = {}
+): number[] | null {
+  if (startNodeId === goalNodeId) return [startNodeId];
+  const { avoidRunwayRefs, forbidIntermediateStands = true } = options;
+
+  const n = graph.nodes.length;
+  if (startNodeId < 0 || startNodeId >= n || goalNodeId < 0 || goalNodeId >= n) return null;
+
+  const goal = graph.nodes[goalNodeId];
+  const gScore = new Float64Array(n).fill(Infinity);
+  const cameFrom = new Int32Array(n).fill(-1);
+  const closed = new Uint8Array(n);
+
+  gScore[startNodeId] = 0;
+  const open = new MinHeap();
+  open.push(
+    startNodeId,
+    Math.hypot(goal.x - graph.nodes[startNodeId].x, goal.y - graph.nodes[startNodeId].y)
+  );
+
+  while (open.size > 0) {
+    const current = open.pop();
+    if (closed[current]) continue;
+    if (current === goalNodeId) {
+      const path: number[] = [];
+      let cur = current;
+      while (cur !== -1) {
+        path.push(cur);
+        cur = cameFrom[cur];
+      }
+      path.reverse();
+      return path;
+    }
+    closed[current] = 1;
+
+    const edges = graph.adj[current];
+    for (let i = 0; i < edges.length; i++) {
+      const e = edges[i];
+      const next = e.from === current ? e.to : e.from;
+      if (closed[next]) continue;
+
+      const nextNode = graph.nodes[next];
+      if (
+        forbidIntermediateStands &&
+        nextNode.kind === 'stand' &&
+        next !== goalNodeId &&
+        next !== startNodeId
+      ) {
+        continue;
+      }
+
+      let weight = e.length;
+      if (e.kind === 'taxilane') {
+        weight *= 1.35;
+      } else if (e.kind === 'stand') {
+        weight *= 2.5;
+      } else if (e.kind === 'runway') {
+        weight *= e.runwayRef && avoidRunwayRefs?.has(e.runwayRef) ? 250.0 : 20.0;
+      }
+
+      const tentativeG = gScore[current] + weight;
+      if (tentativeG < gScore[next]) {
+        cameFrom[next] = current;
+        gScore[next] = tentativeG;
+        const h = Math.hypot(goal.x - nextNode.x, goal.y - nextNode.y);
+        open.push(next, tentativeG + h);
+      }
+    }
+  }
+
+  return null;
+}

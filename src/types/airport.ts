@@ -77,12 +77,15 @@ export interface AirportData {
   parkings: ParkingSpot[];
 }
 
+export type AppMode = 'VIEWER' | 'GROUND' | 'APPROACH';
+
 export interface LayerVisibility {
   runways: boolean;
   taxiways: boolean;
   terminals: boolean;
   gates: boolean;
   labels: boolean;
+  routingGraph: boolean;
 }
 
 export interface CameraState {

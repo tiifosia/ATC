@@ -1,31 +1,51 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { LOD, prepareAirportScene, renderRadarFrame } from '../engine/radarRenderer';
+import { renderGroundDynamicLayer, renderRoutingGraphOverlay } from '../render/groundRenderer';
+import type { GroundSimulationEngine } from '../sim/groundEngine';
 import type {
   AirportData,
+  AppMode,
   CameraState,
   LayerVisibility,
   RadarReadout,
 } from '../types/airport';
-import { computeFitCamera, screenToWorld } from '../utils/projection';
+import type { GroundGraph } from '../types/ground';
+import { computeFitCamera, screenToWorld, worldToScreen } from '../utils/projection';
 
 interface RadarCanvasProps {
   airport: AirportData;
   layers: LayerVisibility;
   resetSignal: number;
   onReadoutChange: (readout: RadarReadout) => void;
+  mode?: AppMode;
+  groundGraph?: GroundGraph | null;
+  groundEngine?: GroundSimulationEngine | null;
+  onGroundSnapshotTick?: () => void;
+  onSelectAircraft?: (id: string | null) => void;
+  onAssignGate?: (standId: string) => void;
+  focusTarget?: { x: number; y: number; seq: number } | null;
 }
 
 const MIN_PPM = 0.015; // Wide approach overview (~50km+ span)
 const MAX_PPM = 5.0; // Detailed gate / parking stand view
+const CLICK_DRAG_THRESHOLD_PX = 5;
 
 export function RadarCanvas({
   airport,
   layers,
   resetSignal,
   onReadoutChange,
+  mode = 'VIEWER',
+  groundGraph = null,
+  groundEngine = null,
+  onGroundSnapshotTick,
+  onSelectAircraft,
+  onAssignGate,
+  focusTarget = null,
 }: RadarCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const offscreenRef = useRef<HTMLCanvasElement | null>(null);
 
   const scene = useMemo(() => prepareAirportScene(airport), [airport]);
 
@@ -33,13 +53,41 @@ export function RadarCanvas({
   const basePpmRef = useRef(0.1);
   const cameraRef = useRef<CameraState>({ centerX: 0, centerY: 0, pixelsPerMeter: 0.1 });
   const layersRef = useRef<LayerVisibility>(layers);
+  const modeRef = useRef<AppMode>(mode);
+  const groundGraphRef = useRef<GroundGraph | null>(groundGraph);
+  const groundEngineRef = useRef<GroundSimulationEngine | null>(groundEngine);
+  const onGroundTickRef = useRef(onGroundSnapshotTick);
   const cursorWorldRef = useRef<{ x: number | null; y: number | null }>({ x: null, y: null });
 
+  const staticDirtyRef = useRef(true);
   const isDraggingRef = useRef(false);
+  const pointerDownPosRef = useRef({ x: 0, y: 0 });
   const lastPointerRef = useRef({ x: 0, y: 0 });
   const rafIdRef = useRef<number | null>(null);
-  const needsDrawRef = useRef(true);
   const initializedRef = useRef(false);
+  const animFocusRef = useRef<{
+    targetX: number;
+    targetY: number;
+    targetPpm: number;
+  } | null>(null);
+
+  useEffect(() => {
+    onGroundTickRef.current = onGroundSnapshotTick;
+  }, [onGroundSnapshotTick]);
+
+  useEffect(() => {
+    modeRef.current = mode;
+    staticDirtyRef.current = true;
+  }, [mode]);
+
+  useEffect(() => {
+    groundGraphRef.current = groundGraph;
+    staticDirtyRef.current = true;
+  }, [groundGraph]);
+
+  useEffect(() => {
+    groundEngineRef.current = groundEngine;
+  }, [groundEngine]);
 
   const emitReadout = useCallback(() => {
     const cam = cameraRef.current;
@@ -53,51 +101,99 @@ export function RadarCanvas({
     });
   }, [onReadoutChange]);
 
-  const scheduleDraw = useCallback(() => {
-    needsDrawRef.current = true;
-    if (rafIdRef.current !== null) return;
-    rafIdRef.current = window.requestAnimationFrame(() => {
-      rafIdRef.current = null;
-      if (!needsDrawRef.current) return;
-      needsDrawRef.current = false;
+  const renderStaticIfNeeded = useCallback(() => {
+    if (!staticDirtyRef.current) return;
+    const { width, height, dpr } = viewportRef.current;
+    if (width <= 0 || height <= 0) return;
 
+    if (!offscreenRef.current) {
+      offscreenRef.current = document.createElement('canvas');
+    }
+    const off = offscreenRef.current;
+    const targetW = Math.round(width * dpr);
+    const targetH = Math.round(height * dpr);
+    if (off.width !== targetW || off.height !== targetH) {
+      off.width = targetW;
+      off.height = targetH;
+    }
+
+    const octx = off.getContext('2d', { alpha: false });
+    if (!octx) return;
+
+    octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    renderRadarFrame(octx, scene, cameraRef.current, layersRef.current, width, height);
+
+    if (layersRef.current.routingGraph && groundGraphRef.current) {
+      renderRoutingGraphOverlay(octx, groundGraphRef.current, cameraRef.current, width, height);
+    }
+
+    staticDirtyRef.current = false;
+  }, [scene]);
+
+  const drawSingleFrame = useCallback(
+    (nowMs: number) => {
       const canvas = canvasRef.current;
       if (!canvas) return;
       const ctx = canvas.getContext('2d', { alpha: false });
       if (!ctx) return;
-
       const { width, height, dpr } = viewportRef.current;
       if (width <= 0 || height <= 0) return;
 
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      renderRadarFrame(ctx, scene, cameraRef.current, layersRef.current, width, height);
-    });
-  }, [scene]);
+      renderStaticIfNeeded();
 
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      if (offscreenRef.current) {
+        ctx.drawImage(offscreenRef.current, 0, 0);
+      }
+
+      if (modeRef.current === 'GROUND' && groundGraphRef.current && groundEngineRef.current) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const snap = groundEngineRef.current.getSnapshot();
+        renderGroundDynamicLayer(ctx, groundGraphRef.current, snap, cameraRef.current, width, height, nowMs);
+      }
+    },
+    [renderStaticIfNeeded]
+  );
+
+  // Trigger static redraw when layers change
+  useEffect(() => {
+    layersRef.current = layers;
+    staticDirtyRef.current = true;
+    drawSingleFrame(performance.now());
+  }, [layers, drawSingleFrame]);
+
+  // Reset view when parent increments resetSignal
   const fitView = useCallback(() => {
     const { width, height } = viewportRef.current;
     if (width <= 0 || height <= 0) return;
+    animFocusRef.current = null;
     const fitted = computeFitCamera(airport.meta.boundsMeters, width, height, 0.86);
     cameraRef.current = fitted;
     basePpmRef.current = fitted.pixelsPerMeter;
-    scheduleDraw();
+    staticDirtyRef.current = true;
     emitReadout();
-  }, [airport.meta.boundsMeters, emitReadout, scheduleDraw]);
+    drawSingleFrame(performance.now());
+  }, [airport.meta.boundsMeters, emitReadout, drawSingleFrame]);
 
-  // Keep layers ref synced and redraw immediately when toggled
-  useEffect(() => {
-    layersRef.current = layers;
-    scheduleDraw();
-  }, [layers, scheduleDraw]);
-
-  // Reset view when parent increments resetSignal
   useEffect(() => {
     if (resetSignal > 0) {
       fitView();
     }
   }, [resetSignal, fitView]);
 
-  // ResizeObserver + HiDPI (devicePixelRatio) canvas sizing
+  // Smooth camera focus when user clicks a Flight Strip
+  useEffect(() => {
+    if (!focusTarget) return;
+    const cam = cameraRef.current;
+    const targetPpm = Math.max(cam.pixelsPerMeter, 0.24);
+    animFocusRef.current = {
+      targetX: focusTarget.x,
+      targetY: focusTarget.y,
+      targetPpm: Math.min(MAX_PPM, targetPpm),
+    };
+  }, [focusTarget]);
+
+  // ResizeObserver + HiDPI canvas sizing
   useEffect(() => {
     const container = containerRef.current;
     const canvas = canvasRef.current;
@@ -130,21 +226,72 @@ export function RadarCanvas({
         ).pixelsPerMeter;
       }
 
-      scheduleDraw();
+      staticDirtyRef.current = true;
+      drawSingleFrame(performance.now());
     };
 
     updateSize();
     const observer = new ResizeObserver(updateSize);
     observer.observe(container);
+    return () => observer.disconnect();
+  }, [airport.meta.boundsMeters, emitReadout, drawSingleFrame]);
 
+  // Main requestAnimationFrame loop (continuous 60fps in GROUND mode or during focus pan)
+  useEffect(() => {
+    let lastTime = performance.now();
+    let lastUiTick = lastTime;
+
+    const tick = (now: number) => {
+      const dtSec = Math.min(0.05, Math.max(0, (now - lastTime) / 1000));
+      lastTime = now;
+
+      // Smooth focus animation if active
+      if (animFocusRef.current) {
+        const tgt = animFocusRef.current;
+        const cam = cameraRef.current;
+        const lerp = 1 - Math.exp(-8 * dtSec);
+        const nx = cam.centerX + (tgt.targetX - cam.centerX) * lerp;
+        const ny = cam.centerY + (tgt.targetY - cam.centerY) * lerp;
+        const np = cam.pixelsPerMeter + (tgt.targetPpm - cam.pixelsPerMeter) * lerp;
+        cameraRef.current = { centerX: nx, centerY: ny, pixelsPerMeter: np };
+        staticDirtyRef.current = true;
+
+        if (
+          Math.hypot(tgt.targetX - nx, tgt.targetY - ny) < 1.5 &&
+          Math.abs(tgt.targetPpm - np) < 0.002
+        ) {
+          cameraRef.current = {
+            centerX: tgt.targetX,
+            centerY: tgt.targetY,
+            pixelsPerMeter: tgt.targetPpm,
+          };
+          animFocusRef.current = null;
+        }
+        emitReadout();
+      }
+
+      if (modeRef.current === 'GROUND' && groundEngineRef.current) {
+        groundEngineRef.current.step(dtSec);
+        drawSingleFrame(now);
+        if (now - lastUiTick >= 120) {
+          lastUiTick = now;
+          onGroundTickRef.current?.();
+        }
+      } else if (staticDirtyRef.current) {
+        drawSingleFrame(now);
+      }
+
+      rafIdRef.current = window.requestAnimationFrame(tick);
+    };
+
+    rafIdRef.current = window.requestAnimationFrame(tick);
     return () => {
-      observer.disconnect();
       if (rafIdRef.current !== null) {
         window.cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
       }
     };
-  }, [airport.meta.boundsMeters, emitReadout, scheduleDraw]);
+  }, [drawSingleFrame, emitReadout]);
 
   // Non-passive wheel listener for smooth cursor-anchored zooming
   useEffect(() => {
@@ -153,6 +300,7 @@ export function RadarCanvas({
 
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
+      animFocusRef.current = null;
       const rect = canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
@@ -161,14 +309,12 @@ export function RadarCanvas({
       const cam = cameraRef.current;
       const [worldBeforeX, worldBeforeY] = screenToWorld(sx, sy, cam, width, height);
 
-      // Smooth exponential zoom factor normalized across mouse wheel & trackpad pinch/scroll
       const clampedDelta = Math.max(-120, Math.min(120, e.deltaY));
       const zoomScale = Math.exp(-clampedDelta * 0.0022);
       const nextPpm = Math.max(MIN_PPM, Math.min(MAX_PPM, cam.pixelsPerMeter * zoomScale));
 
       if (nextPpm === cam.pixelsPerMeter) return;
 
-      // Keep the world coordinate under the cursor pinned to the same screen pixel
       const nextCenterX = worldBeforeX - (sx - width * 0.5) / nextPpm;
       const nextCenterY = worldBeforeY + (sy - height * 0.5) / nextPpm;
 
@@ -178,18 +324,76 @@ export function RadarCanvas({
         pixelsPerMeter: nextPpm,
       };
       cursorWorldRef.current = { x: worldBeforeX, y: worldBeforeY };
-
-      scheduleDraw();
+      staticDirtyRef.current = true;
       emitReadout();
+      drawSingleFrame(performance.now());
     };
 
     canvas.addEventListener('wheel', handleWheel, { passive: false });
     return () => canvas.removeEventListener('wheel', handleWheel);
-  }, [emitReadout, scheduleDraw]);
+  }, [emitReadout, drawSingleFrame]);
+
+  const handleCanvasClick = useCallback(
+    (sx: number, sy: number) => {
+      if (modeRef.current !== 'GROUND' || !groundEngineRef.current || !groundGraphRef.current) {
+        return;
+      }
+      const { width, height } = viewportRef.current;
+      const cam = cameraRef.current;
+      const snap = groundEngineRef.current.getSnapshot();
+
+      // 1. Hit-test aircraft within 20px screen radius
+      let closestAcId: string | null = null;
+      let closestAcDist = 20;
+      for (const ac of snap.aircraft) {
+        const [ax, ay] = worldToScreen(ac.x, ac.y, cam, width, height);
+        const d = Math.hypot(ax - sx, ay - sy);
+        if (d < closestAcDist) {
+          closestAcDist = d;
+          closestAcId = ac.id;
+        }
+      }
+      if (closestAcId) {
+        onSelectAircraft?.(closestAcId);
+        return;
+      }
+
+      // 2. If an arrival needing/changing a gate is selected, hit-test unoccupied stands within 18px
+      const selected = snap.selectedAircraftId
+        ? snap.aircraft.find((a) => a.id === snap.selectedAircraftId)
+        : undefined;
+      if (
+        selected &&
+        selected.role === 'ARR' &&
+        (selected.phase === 'WAIT_GATE' ||
+          selected.phase === 'TAXI_IN' ||
+          selected.phase === 'HOLD_SHORT_CROSS')
+      ) {
+        let closestStandId: string | null = null;
+        let closestStandDist = 18;
+        for (const stand of groundGraphRef.current.stands) {
+          if (snap.occupiedStandIds.has(stand.id)) continue;
+          const [px, py] = worldToScreen(stand.x, stand.y, cam, width, height);
+          const d = Math.hypot(px - sx, py - sy);
+          if (d < closestStandDist) {
+            closestStandDist = d;
+            closestStandId = stand.id;
+          }
+        }
+        if (closestStandId) {
+          onAssignGate?.(closestStandId);
+          return;
+        }
+      }
+    },
+    [onSelectAircraft, onAssignGate]
+  );
 
   const handlePointerDown = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0) return;
+    animFocusRef.current = null;
     isDraggingRef.current = true;
+    pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
     lastPointerRef.current = { x: e.clientX, y: e.clientY };
     e.currentTarget.setPointerCapture(e.pointerId);
     e.currentTarget.style.cursor = 'grabbing';
@@ -215,24 +419,37 @@ export function RadarCanvas({
           centerX: cam.centerX - dx / cam.pixelsPerMeter,
           centerY: cam.centerY + dy / cam.pixelsPerMeter,
         };
-        scheduleDraw();
+        staticDirtyRef.current = true;
+        drawSingleFrame(performance.now());
       }
 
       const [wx, wy] = screenToWorld(sx, sy, cameraRef.current, width, height);
       cursorWorldRef.current = { x: wx, y: wy };
       emitReadout();
     },
-    [emitReadout, scheduleDraw]
+    [emitReadout, drawSingleFrame]
   );
 
-  const endDrag = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!isDraggingRef.current) return;
-    isDraggingRef.current = false;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-    e.currentTarget.style.cursor = 'crosshair';
-  }, []);
+  const endDrag = useCallback(
+    (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (!isDraggingRef.current) return;
+      isDraggingRef.current = false;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      e.currentTarget.style.cursor = 'crosshair';
+
+      const moved = Math.hypot(
+        e.clientX - pointerDownPosRef.current.x,
+        e.clientY - pointerDownPosRef.current.y
+      );
+      if (moved < CLICK_DRAG_THRESHOLD_PX) {
+        const rect = e.currentTarget.getBoundingClientRect();
+        handleCanvasClick(e.clientX - rect.left, e.clientY - rect.top);
+      }
+    },
+    [handleCanvasClick]
+  );
 
   const handlePointerLeave = useCallback(() => {
     if (!isDraggingRef.current) {
